@@ -101,6 +101,11 @@ type LogBatcherOptions struct {
 	// MaxInFlight is the number of requests sent at the same time (DefaultLogBatchesInFlight).
 	// Add blocks while that many are under way.
 	MaxInFlight int
+	// OnBatch, if set, is called once for every batch when its request has ended, from the goroutine
+	// of the request: logs is the number of logs in the batch, err is nil, the error of the request,
+	// or a *LogBatchError for logs the server did not accept. It must not block and must not call
+	// Sync or Close. Errors are still returned by Close as well.
+	OnBatch func(logs int, err error)
 }
 
 func (o LogBatcherOptions) withDefaults() LogBatcherOptions {
@@ -127,7 +132,8 @@ func (o LogBatcherOptions) withDefaults() LogBatcherOptions {
 // has passed, and on Flush and Close.
 //
 // Requests are sent in the background, up to MaxInFlight at a time; their errors, including logs the
-// server answered but did not accept (LogBatchError), are returned by Close. A failed batch is not
+// server answered but did not accept (LogBatchError), are returned by Close and passed to
+// LogBatcherOptions.OnBatch as they happen. Sync waits for the requests without closing. A failed batch is not
 // sent again: ReportPortal has no key to recognize a log it has seen already, so a repeated batch
 // could store its logs twice.
 //
@@ -137,10 +143,23 @@ type LogBatcher struct {
 	client *ReportingClient
 	opts   LogBatcherOptions
 
-	mu          sync.Mutex
-	logs        []*openapi.SaveLogRQ
-	files       []Multipart
-	bytes       int
+	// slots limits the requests under way to MaxInFlight
+	slots chan struct{}
+	// begin and observe, if set, are told about every request: begin when it starts, observe with
+	// what begin returned when it ended. The session uses them for its breaker, which needs to know
+	// what happened while a request was under way (see breaker.record).
+	begin   func() uint64
+	observe func(token uint64, logs int, err error)
+
+	mu    sync.Mutex
+	logs  []*openapi.SaveLogRQ
+	files []Multipart
+	bytes int
+	// taken numbers the batches; unfinished are the numbers of the batches whose request has not
+	// ended yet, from the moment they are taken, and finished is closed and replaced when one ends
+	taken       uint64
+	unfinished  map[uint64]struct{}
+	finished    chan struct{}
 	closed      bool
 	requests    errgroup.Group
 	stop        chan struct{}
@@ -158,13 +177,15 @@ func NewLogBatcher(
 	opts LogBatcherOptions,
 ) *LogBatcher {
 	b := &LogBatcher{
-		ctx:     ctx,
-		client:  client,
-		opts:    opts.withDefaults(),
-		stop:    make(chan struct{}),
-		stopped: make(chan struct{}),
+		ctx:        ctx,
+		client:     client,
+		opts:       opts.withDefaults(),
+		unfinished: map[uint64]struct{}{},
+		finished:   make(chan struct{}),
+		stop:       make(chan struct{}),
+		stopped:    make(chan struct{}),
 	}
-	b.requests.SetLimit(b.opts.MaxInFlight)
+	b.slots = make(chan struct{}, b.opts.MaxInFlight)
 	if b.opts.FlushInterval > 0 {
 		go b.flushPeriodically()
 	} else {
@@ -223,6 +244,49 @@ func (b *LogBatcher) Add(log *openapi.SaveLogRQ, files ...Multipart) error {
 	return nil
 }
 
+// Sync sends the current batch, however small it is, and waits until the requests of all batches
+// taken so far have ended, or ctx is done. Unlike Close, the batcher stays usable. It does not block
+// on MaxInFlight: when no request slot is free, the batch waits for one in the background.
+//
+// The error is ctx's error when ctx ended first; errors of the requests are returned by Close (and
+// passed to OnBatch).
+func (b *LogBatcher) Sync(ctx context.Context) error {
+	b.mu.Lock()
+	if batch := b.take(); batch != nil {
+		// started under the lock, so that Close, which sets closed under it, waits for the request
+		// the request waits for its slot in the background, so that ctx bounds only the wait below
+		b.requests.Go(func() error {
+			if !b.acquire(b.ctx) {
+				return b.runWithoutSlot(batch)
+			}
+			return b.run(batch)
+		})
+	}
+	target := b.taken
+	b.mu.Unlock()
+
+	for {
+		b.mu.Lock()
+		pending := false
+		for n := range b.unfinished {
+			if n <= target {
+				pending = true
+				break
+			}
+		}
+		finished := b.finished
+		b.mu.Unlock()
+		if !pending {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-finished:
+		}
+	}
+}
+
 // Flush sends the current batch, however small it is. It does not wait for the request.
 func (b *LogBatcher) Flush() {
 	b.mu.Lock()
@@ -252,33 +316,84 @@ func (b *LogBatcher) Close() error {
 
 // logBatch is the content of one request.
 type logBatch struct {
+	n     uint64
 	logs  []*openapi.SaveLogRQ
 	files []Multipart
 }
 
 // take empties the current batch and returns it, or nil if there is nothing to send. The caller
-// holds b.mu.
+// holds b.mu. From here on the batch counts as unfinished for Sync.
 func (b *LogBatcher) take() *logBatch {
 	if len(b.logs) == 0 {
 		return nil
 	}
-	batch := &logBatch{logs: b.logs, files: b.files}
+	b.taken++
+	batch := &logBatch{n: b.taken, logs: b.logs, files: b.files}
+	b.unfinished[batch.n] = struct{}{}
 	b.logs, b.files, b.bytes = nil, nil, 0
 	return batch
 }
 
-// send starts the request of a batch; it blocks while MaxInFlight requests are under way.
+// acquire takes a request slot and reports whether it got one before ctx was done.
+func (b *LogBatcher) acquire(ctx context.Context) bool {
+	select {
+	case b.slots <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// send starts the request of a batch; it blocks while MaxInFlight requests are under way. Once the
+// batcher's context is done the request is started without a slot: it fails at once.
 func (b *LogBatcher) send(batch *logBatch) {
 	if batch == nil {
 		return
 	}
+	acquired := b.acquire(b.ctx)
 	b.requests.Go(func() error {
-		entries, err := b.client.SaveLogBatch(b.ctx, batch.logs, batch.files)
-		if err != nil {
-			return fmt.Errorf("sending a batch of %d logs: %w", len(batch.logs), err)
+		if !acquired {
+			return b.runWithoutSlot(batch)
 		}
-		return checkLogBatch(entries, len(batch.logs))
+		return b.run(batch)
 	})
+}
+
+// run sends a batch with a slot already taken and gives the slot back.
+func (b *LogBatcher) run(batch *logBatch) error {
+	defer func() { <-b.slots }()
+	return b.runWithoutSlot(batch)
+}
+
+// runWithoutSlot sends a batch, reports the result and marks the batch finished.
+func (b *LogBatcher) runWithoutSlot(batch *logBatch) error {
+	var token uint64
+	if b.begin != nil {
+		token = b.begin()
+	}
+	err := b.request(batch)
+	if b.observe != nil {
+		b.observe(token, len(batch.logs), err)
+	}
+	if b.opts.OnBatch != nil {
+		b.opts.OnBatch(len(batch.logs), err)
+	}
+
+	b.mu.Lock()
+	delete(b.unfinished, batch.n)
+	close(b.finished)
+	b.finished = make(chan struct{})
+	b.mu.Unlock()
+
+	return err
+}
+
+func (b *LogBatcher) request(batch *logBatch) error {
+	entries, err := b.client.SaveLogBatch(b.ctx, batch.logs, batch.files)
+	if err != nil {
+		return fmt.Errorf("sending a batch of %d logs: %w", len(batch.logs), err)
+	}
+	return checkLogBatch(entries, len(batch.logs))
 }
 
 // checkLogBatch turns the answer for a batch into an error if a log was not accepted. Only entries

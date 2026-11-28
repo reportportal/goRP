@@ -1,7 +1,9 @@
 package gorp
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -398,4 +400,83 @@ func TestLogBatcher_ConcurrentAddAndTimer(t *testing.T) {
 	for msg, n := range seen {
 		assert.Equal(t, 1, n, msg)
 	}
+}
+
+func TestLogBatcher_SyncWaitsForRequestsAndKeepsBatcherOpen(t *testing.T) {
+	t.Parallel()
+
+	srv := newLogServer(t)
+	release := make(chan struct{})
+	var held atomic.Bool
+	srv.handle = func(http.ResponseWriter) bool {
+		if held.CompareAndSwap(false, true) {
+			<-release
+		}
+		return false
+	}
+	var batches atomic.Int32
+	b := NewLogBatcher(t.Context(), srv.client(t), LogBatcherOptions{
+		FlushInterval: noTimer, MaxEntries: 2, MaxInFlight: 1,
+		OnBatch: func(int, error) { batches.Add(1) },
+	})
+	require.NoError(t, b.Add(testLog("a")))
+	require.NoError(t, b.Add(testLog("b"))) // a full batch: its request is held by the server
+	require.NoError(t, b.Add(testLog("c"))) // the current batch, sent by Sync
+
+	// no free slot: Sync does not block on it, ctx bounds the wait
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	require.ErrorIs(t, b.Sync(ctx), context.DeadlineExceeded)
+
+	close(release)
+	require.NoError(t, b.Sync(t.Context()))
+	assert.Equal(t, 3, srv.logCount(), "everything taken before Sync is sent when it returns")
+	assert.EqualValues(t, 2, batches.Load())
+
+	require.NoError(t, b.Add(testLog("d")), "the batcher stays open")
+	require.NoError(t, b.Sync(t.Context()))
+	assert.Equal(t, 4, srv.logCount())
+	require.NoError(t, b.Sync(t.Context()), "nothing to send")
+	require.NoError(t, b.Close())
+}
+
+func TestLogBatcher_OnBatchGetsEveryResult(t *testing.T) {
+	t.Parallel()
+
+	srv := newLogServer(t)
+	var calls atomic.Int32
+	srv.handle = func(w http.ResponseWriter) bool {
+		if calls.Add(1) == 1 {
+			http.Error(w, "boom", http.StatusInternalServerError)
+			return true
+		}
+		return false
+	}
+	var mu sync.Mutex
+	results := map[string]int{}
+	b := NewLogBatcher(t.Context(), srv.client(t), LogBatcherOptions{
+		FlushInterval: noTimer, MaxEntries: 1, MaxInFlight: 1,
+		OnBatch: func(logs int, err error) {
+			mu.Lock()
+			defer mu.Unlock()
+			var batchErr *LogBatchError
+			var httpErr *HTTPError
+			switch {
+			case err == nil:
+				results["ok"] += logs
+			case errors.As(err, &batchErr):
+				results["rejected"] += logs
+			case errors.As(err, &httpErr):
+				results["failed"] += logs
+			}
+		},
+	})
+	for _, msg := range []string{"first", "good", "bad"} {
+		require.NoError(t, b.Add(testLog(msg)))
+	}
+	require.Error(t, b.Close(), "Close still returns the first error")
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, map[string]int{"failed": 1, "ok": 1, "rejected": 1}, results)
 }

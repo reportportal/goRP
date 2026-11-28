@@ -38,6 +38,10 @@ type hierarchyServer struct {
 	logs []map[string]any
 	// rejectLogs makes the server answer every log the way ReportPortal rejects one: inside a 201
 	rejectLogs bool
+	// failStart makes the server answer the start of the item with this name with a 500, once
+	// failGate is closed (if set)
+	failStart string
+	failGate  chan struct{}
 }
 
 func newHierarchyServer(t *testing.T, project string) (*hierarchyServer, *httptest.Server) {
@@ -78,7 +82,17 @@ func newHierarchyServer(t *testing.T, project string) (*hierarchyServer, *httpte
 	mux.HandleFunc("POST /api/v2/"+project+"/item/", func(w http.ResponseWriter, r *http.Request) {
 		body := decode(r)
 		rec.mu.Lock()
-		id := fmt.Sprintf("item-%d", len(rec.items)+1)
+		if body["name"] == rec.failStart {
+			gate := rec.failGate
+			rec.mu.Unlock()
+			if gate != nil {
+				<-gate
+			}
+			http.Error(w, `{"errorCode":5000,"message":"boom"}`, http.StatusInternalServerError)
+			return
+		}
+		// the server stores the item with the uuid of the request
+		id, _ := body["uuid"].(string)
 		rec.items = append(rec.items, recordedItem{
 			ID:       id,
 			ParentID: strings.TrimPrefix(r.URL.Path, "/api/v2/"+project+"/item/"),

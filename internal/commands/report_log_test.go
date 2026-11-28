@@ -20,16 +20,19 @@ func newTestReporter(t *testing.T) (*reporter, *hierarchyServer) {
 	cfg := &clientConfig{URL: srv.URL, Project: "proj", ApiKey: "tok"}
 	rep := newReporter(context.Background(), nil, buildReportingClient(t.Context(), cfg), "launch",
 		reporterOptions{})
-	t.Cleanup(func() { _ = rep.logs.Close() })
-	rep.launchUUID = "launch-1"
-	rep.tests["pkg/TestOne"] = "item-1"
+	launch, err := rep.session.AttachLaunch("launch-1")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = rep.session.Close(context.Background()) })
+	rep.launch, rep.launchUUID = launch, launch.UUID()
+	rep.tests["pkg/TestOne"] = launch.Item("item-1")
 	return rep, rec
 }
 
-// sentLogs finishes the logs of the reporter and returns what the server got.
+// sentLogs sends the logs of the reporter and returns what the server got.
 func sentLogs(t *testing.T, rep *reporter, rec *hierarchyServer) []map[string]any {
 	t.Helper()
-	require.NoError(t, rep.finishLogs())
+	rep.releasePendingLog()
+	require.NoError(t, rep.session.Flush(t.Context()))
 	rec.mu.Lock()
 	defer rec.mu.Unlock()
 	return rec.logs

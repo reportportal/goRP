@@ -3,6 +3,7 @@ package commands
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/urfave/cli/v3"
 
+	gorppkg "github.com/reportportal/goRP/v5/pkg/gorp"
 	"github.com/reportportal/goRP/v5/pkg/openapi"
 )
 
@@ -27,8 +29,9 @@ type recordingServer struct {
 	mu            sync.Mutex
 	logCalls      int
 	logBodies     []string
-	launchFinish  []string // request bodies of launch finish calls
-	itemFinishes  []string // "<path> <body>" of item finish calls, in order
+	launchFinish  []string          // request bodies of launch finish calls
+	itemFinishes  []string          // "<path> <body>" of item finish calls, in order
+	itemUUIDs     map[string]string // item name -> the uuid it was started with
 	failLogSaving bool
 	onItemStart   func() // optional hook; the handler then blocks until the client gives up
 }
@@ -36,7 +39,7 @@ type recordingServer struct {
 func newRecordingServer(t *testing.T, project string, failLogSaving bool) *recordingServer {
 	t.Helper()
 
-	rs := &recordingServer{failLogSaving: failLogSaving}
+	rs := &recordingServer{failLogSaving: failLogSaving, itemUUIDs: map[string]string{}}
 	reply := func(w http.ResponseWriter, body map[string]string) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(body)
@@ -70,11 +73,13 @@ func newRecordingServer(t *testing.T, project string, failLogSaving bool) *recor
 			}
 			return
 		}
-		if r.URL.Path == prefix+"/item/" {
-			reply(w, map[string]string{"id": "suite-1"})
-			return
-		}
-		reply(w, map[string]string{"id": "test-1"})
+		// the server stores the item with the uuid of the request
+		var body struct{ Name, UUID string }
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		rs.mu.Lock()
+		rs.itemUUIDs[body.Name] = body.UUID
+		rs.mu.Unlock()
+		reply(w, map[string]string{"id": body.UUID})
 	})
 	mux.HandleFunc("PUT "+prefix+"/item/", func(w http.ResponseWriter, r *http.Request) {
 		rs.mu.Lock()
@@ -259,8 +264,8 @@ func TestReporterLog_ItemUUID(t *testing.T) {
 	t.Parallel()
 
 	rep, rec := newTestReporter(t)
-	rep.suites = map[string]string{"p": "suite-1"}
-	rep.tests["p/TestA"] = "test-1"
+	rep.suites = map[string]*gorppkg.Item{"p": rep.launch.Item("suite-1")}
+	rep.tests["p/TestA"] = rep.launch.Item("test-1")
 
 	rep.log(&testEvent{Action: testActionOutput, Package: "p", Test: "TestA", Output: "in test\n"})
 	rep.log(&testEvent{Action: testActionOutput, Package: "p", Output: "package level\n"})
@@ -453,8 +458,11 @@ func TestReportLaunch_CancelledContextInterruptsLaunch(t *testing.T) {
 	srv.onItemStart = cancel
 
 	cfg := &clientConfig{URL: srv.URL, Project: project, ApiKey: "tok"}
+	start := time.Now()
 	_, _, err := reportLaunch(ctx, cfg, reportCmd(file, "launch", false))
 	require.Error(t, err)
+	// the request under way is canceled, not waited for (the handler would give up after 5 s)
+	assert.Less(t, time.Since(start), 3*time.Second)
 
 	srv.mu.Lock()
 	defer srv.mu.Unlock()
@@ -480,11 +488,101 @@ func TestReportLaunch_InterruptFinishesOpenItemsBeforeLaunch(t *testing.T) {
 	srv.mu.Lock()
 	defer srv.mu.Unlock()
 	require.Len(t, srv.itemFinishes, 2, "both running items must be finished")
-	assert.Contains(t, srv.itemFinishes[0], "/item/test-1", "the innermost item goes first")
-	assert.Contains(t, srv.itemFinishes[1], "/item/suite-1")
+	assert.Contains(
+		t,
+		srv.itemFinishes[0],
+		"/item/"+srv.itemUUIDs["TestA"],
+		"the innermost item goes first",
+	)
+	assert.Contains(t, srv.itemFinishes[1], "/item/"+srv.itemUUIDs["p"])
 	for _, f := range srv.itemFinishes {
 		assert.Contains(t, f, `"status":"INTERRUPTED"`)
 	}
 	require.Len(t, srv.launchFinish, 1)
 	assert.Contains(t, srv.launchFinish[0], `"status":"INTERRUPTED"`)
+}
+
+// A failed request stops the reporter: the events after it are not reported, the items that are
+// running and the launch are finished as INTERRUPTED.
+func TestReportLaunch_FailedStartInterruptsLaunch(t *testing.T) {
+	t.Parallel()
+
+	rec, srv := newHierarchyServer(t, "proj")
+	rec.failStart = "TestB"
+	lines := []string{event("run", "TestA"), event("pass", "TestA"), event("run", "TestB")}
+	for i := range 200 {
+		test := fmt.Sprintf("TestC%d", i)
+		lines = append(lines, event("run", test), event("pass", test))
+	}
+	lines = append(lines, event("pass", "TestB"), event("pass", ""))
+	file := writeEventLines(t, lines...)
+	cfg := &clientConfig{URL: srv.URL, Project: "proj", ApiKey: "tok"}
+
+	_, _, err := reportLaunch(t.Context(), cfg, reportCmd(file, "launch", false))
+
+	var httpErr *gorppkg.HTTPError
+	require.ErrorAs(t, err, &httpErr)
+	assert.Contains(t, err.Error(), `start item "TestB"`)
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	assert.Equal(t, "INTERRUPTED", rec.launchFinish["status"])
+	suite := rec.items[0]
+	require.Equal(t, "example/pkg", suite.Body["name"])
+	assert.Equal(t, []string{"INTERRUPTED"}, rec.finishStatuses[suite.ID])
+	assert.Equal(t, []string{"PASSED"}, rec.finishStatuses[rec.items[1].ID], "TestA")
+	assert.Less(t, len(rec.items), 200, "the events after the failure are not all reported")
+}
+
+// A failure that happens after the whole input was read (a file is read in no time) stops the
+// reporting too: what is still queued is dropped, not sent.
+func TestReporter_FailureAfterInputEndedStopsReporting(t *testing.T) {
+	t.Parallel()
+
+	rec, srv := newHierarchyServer(t, "proj")
+	rec.failStart = "TestB"
+	rec.failGate = make(chan struct{})
+	cfg := &clientConfig{URL: srv.URL, Project: "proj", ApiKey: "tok"}
+	input := make(chan *testEvent)
+	rep := newReporter(
+		t.Context(),
+		input,
+		buildReportingClient(t.Context(), cfg),
+		"launch",
+		reporterOptions{},
+	)
+	errCh := make(chan error, 1)
+	go func() { errCh <- rep.receive() }()
+
+	at := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	send := func(action, test string) {
+		input <- &testEvent{Time: at, Action: action, Package: "example/pkg", Test: test}
+	}
+	send("run", "TestA")
+	send("pass", "TestA")
+	send("run", "TestB")
+	for i := range 200 {
+		send("run", fmt.Sprintf("TestC%d", i))
+		send("pass", fmt.Sprintf("TestC%d", i))
+	}
+	send("pass", "TestB")
+	send("pass", "")
+	close(input)
+	// the reporter waits in its final flush now; TestB fails only then
+	close(rec.failGate)
+
+	select {
+	case err := <-errCh:
+		assert.Contains(t, err.Error(), `start item "TestB"`)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the reporter did not stop")
+	}
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	assert.LessOrEqual(
+		t,
+		len(rec.items),
+		5,
+		"suite, TestA and at most a start or two after the failure",
+	)
+	assert.Equal(t, "INTERRUPTED", rec.launchFinish["status"])
 }

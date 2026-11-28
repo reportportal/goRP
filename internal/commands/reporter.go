@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	gorppkg "github.com/reportportal/goRP/v5/pkg/gorp"
@@ -97,28 +98,35 @@ var errEventsBeforeLaunch = errors.New(
 )
 
 type reporter struct {
-	ctx        context.Context
-	input      <-chan *testEvent
-	client     *gorppkg.ReportingClient
+	ctx   context.Context
+	input <-chan *testEvent
+	// session sends what is reported in the background, in order; launch is its launch once started
+	session    *gorppkg.Session
+	launch     *gorppkg.Launch
 	launchName string
 	launchUUID string
 	failed     bool
-	// openItems are the started, not yet finished items (suites and tests) in start order
-	openItems        []string
+	// reportErr is the first reporting error; reportFailed is closed when it is set
+	reportErr    error
+	reportFailed chan struct{}
+	failOnce     sync.Once
+	// openItems are the started, not yet finished items (suites and tests) in start order. They are
+	// the state of the stream (which test can be a parent), Launch.Abort finishes what is left open.
+	openItems        []*gorppkg.Item
 	launchAttributes []openapi.ItemAttributesRQ
-	tests            map[string]string
+	tests            map[string]*gorppkg.Item
 	// paused are the tests that called t.Parallel() and wait for their turn; they cannot have subtests
 	// started while paused, so a test named like them ("a/b" next to a paused "a") is not their child
 	paused map[string]bool
 	// parents maps a started test to its parent test ("" when its parent is the package suite)
 	parents map[string]string
-	suites  map[string]string
-	// logs sends the logs in batches: by size and, for long-running tests, by time
-	logs *gorppkg.LogBatcher
-	// pendingLog is the latest log while output that continues it may still follow (see shouldMergeOutput).
-	// The batcher owns what it was given and may send it at any time, so such a log is held back here.
-	pendingLog  *openapi.SaveLogRQ
-	reportEmpty bool
+	suites  map[string]*gorppkg.Item
+	// pendingLog is the latest log while output that continues it may still follow (see shouldMergeOutput),
+	// pendingLogItem its item (nil for the launch). The session owns what it was given and may send it
+	// at any time, so such a log is held back here.
+	pendingLog     *openapi.SaveLogRQ
+	pendingLogItem *gorppkg.Item
+	reportEmpty    bool
 	// skippedIssue keeps skipped tests "To Investigate" (true, ReportPortal's default) or marks them "No Defect"
 	skippedIssue bool
 	// launchLink is the UI link of the finished launch, as returned by ReportPortal
@@ -181,31 +189,35 @@ func newReporter(
 		input:            input,
 		launchName:       launchName,
 		launchAttributes: attributes,
-		client:           client,
-		tests:            map[string]string{},
+		reportFailed:     make(chan struct{}),
+		tests:            map[string]*gorppkg.Item{},
 		paused:           map[string]bool{},
 		parents:          map[string]string{},
-		suites:           map[string]string{},
+		suites:           map[string]*gorppkg.Item{},
 		buildOutput:      map[string][]string{},
 		retries:          opts.retries,
 		containers:       map[string]bool{},
 		parameters:       map[string][]testParameter{},
 		failedTests:      map[testKey]bool{},
 		failedPackages:   map[string]bool{},
-		logs: gorppkg.NewLogBatcher(ctx, client, gorppkg.LogBatcherOptions{
-			MaxEntries:  logsBatchSize,
-			MaxInFlight: maxLogBatchesInFlight,
-		}),
-		reportEmpty:  opts.reportEmpty,
-		skippedIssue: opts.skippedIssue,
-		description:  opts.description,
-		mode:         opts.mode,
-		rerun:        opts.rerun || opts.rerunOf != "",
-		rerunOf:      opts.rerunOf,
+		reportEmpty:      opts.reportEmpty,
+		skippedIssue:     opts.skippedIssue,
+		description:      opts.description,
+		mode:             opts.mode,
+		rerun:            opts.rerun || opts.rerunOf != "",
+		rerunOf:          opts.rerunOf,
 	}
 	if r.mode == "" {
 		r.mode = gorppkg.LaunchModes.Default
 	}
+	// WithRetry stays off: the reporter has never repeated a request
+	r.session = gorppkg.NewSession(client,
+		gorppkg.WithLogBatching(gorppkg.LogBatcherOptions{
+			MaxEntries:  logsBatchSize,
+			MaxInFlight: maxLogBatchesInFlight,
+		}),
+		gorppkg.WithErrorHandler(r.fail),
+	)
 	if opts.joined != nil {
 		r.joined = opts.joined
 		r.launchUUID = opts.joined.UUID
@@ -243,8 +255,8 @@ func (r *reporter) reportEvent(ev *testEvent) error {
 }
 
 func (r *reporter) receive() error {
-	// stops the flush timer of the batcher on every way out; closing twice is fine
-	defer func() { _ = r.logs.Close() }()
+	// stops the goroutines of the session on every way out; after Finish or Abort it does nothing
+	defer func() { _ = r.session.Close(r.ctx) }()
 
 	held := time.NewTicker(pendingLogMaxAge)
 	defer held.Stop()
@@ -280,71 +292,126 @@ func (r *reporter) receive() error {
 		prevEventTime = ev.Time
 	}
 
+	// reporting failed: the events that are left are not read (fail fast)
+	if err := r.reportError(); err != nil {
+		r.interrupt(prevEventTime)
+		return err
+	}
 	// the input ended because we were canceled, not because the test run is complete
 	if r.ctx.Err() != nil {
 		r.interrupt(prevEventTime)
 		return r.ctx.Err()
 	}
+	if !r.started {
+		return nil
+	}
 
-	// send the logs that are left, wait for all log batches and surface any failures
-	if err := r.finishLogs(); err != nil {
+	// send what is left, wait for it and surface any failures. A file is read in no time, so most of
+	// the reporting may still be queued here: the first failure stops the wait, like it stops reading.
+	r.releasePendingLog()
+	if err := r.flushUntilFailed(); err != nil {
 		r.interrupt(prevEventTime)
-		return fmt.Errorf("reporting logs: %w", err)
+		return r.firstError(err)
 	}
 
-	// finish launch if started; a joined launch is finished by whoever started it
-	if r.started && r.joined == nil {
-		status := gorppkg.Statuses.Passed
-		if r.launchFailed() {
-			status = gorppkg.Statuses.Failed
-		}
-		if err := r.finishLaunch(r.ctx, status, prevEventTime); err != nil {
-			return err
-		}
+	// a joined launch is finished by whoever started it
+	if r.joined != nil {
+		return r.session.Close(r.ctx)
 	}
-	return nil
+	status := gorppkg.Statuses.Passed
+	if r.launchFailed() {
+		status = gorppkg.Statuses.Failed
+	}
+	rs, err := r.launch.Finish(r.ctx, &openapi.FinishExecutionRQ{
+		Status:  status.Ptr(),
+		EndTime: prevEventTime,
+	})
+	if errors.Is(err, gorppkg.ErrLaunchNotFinished) {
+		r.interrupt(prevEventTime)
+	}
+	if rs != nil {
+		r.launchLink = rs.GetLink()
+	}
+	return err
 }
 
-// nextEvent waits for the next event; ok is false when the input has ended. While the input is silent
-// (a test that runs long, or hangs), the log that is held back for its continuation is released on
-// every tick of release, so that the last line a test printed does not stay here.
+// flushUntilFailed waits for what is queued, until it is sent or a reporting error happens.
+func (r *reporter) flushUntilFailed() error {
+	ctx, cancel := context.WithCancel(r.ctx)
+	defer cancel()
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		select {
+		case <-r.reportFailed:
+			cancel()
+		case <-stop:
+		}
+	}()
+	return r.session.Flush(ctx)
+}
+
+// fail is the error handler of the session: the first reporting error stops the reporter.
+func (r *reporter) fail(err error) {
+	r.failOnce.Do(func() {
+		r.reportErr = err
+		close(r.reportFailed)
+	})
+}
+
+// reportError returns the first reporting error, nil if there was none.
+func (r *reporter) reportError() error {
+	select {
+	case <-r.reportFailed:
+		return r.reportErr
+	default:
+		return nil
+	}
+}
+
+// firstError prefers the first reporting error to err, which may join several.
+func (r *reporter) firstError(err error) error {
+	if first := r.reportError(); first != nil {
+		return first
+	}
+	return err
+}
+
+// nextEvent waits for the next event; ok is false when the input has ended or reporting has failed.
+// While the input is silent (a test that runs long, or hangs), the log that is held back for its
+// continuation is released on every tick of release, so that the last line a test printed does not
+// stay here.
 func (r *reporter) nextEvent(release <-chan time.Time) (*testEvent, bool) {
 	for {
 		select {
 		case ev, ok := <-r.input:
 			return ev, ok
+		case <-r.reportFailed:
+			return nil, false
 		case <-release:
 			r.releasePendingLog()
 		}
 	}
 }
 
-// interrupt makes a best-effort attempt to deliver buffered logs and to finish the launch as
-// INTERRUPTED, so it does not stay IN_PROGRESS forever after a mid-stream failure.
+// interrupt ends the launch after a failure or a cancellation, so that it does not stay IN_PROGRESS:
+// what is queued and not sent is dropped, the logs already batched are sent, the items that are
+// still running are finished as INTERRUPTED, innermost first, and then the launch, unless it is joined.
+// ReportPortal calculates the status of a launch that still has running items on its own (FAILED),
+// so the items go first.
 func (r *reporter) interrupt(endTime time.Time) {
-	if !r.started {
+	if r.launch == nil {
 		return
 	}
 	// the original context may be the reason we are here
 	ctx := context.WithoutCancel(r.ctx)
-
-	if err := r.finishLogs(); err != nil {
-		slog.Warn("unable to report remaining logs", "error", err)
-	}
-	// ReportPortal calculates the status of a launch that still has running items on its own (FAILED),
-	// so finish them first, innermost first, to keep the INTERRUPTED status of the launch.
-	for len(r.openItems) > 0 {
-		id := r.openItems[len(r.openItems)-1]
-		if err := r.finishItem(ctx, id, endTime, gorppkg.Statuses.Interrupted); err != nil {
-			slog.Warn("unable to finish interrupted item", "item", id, "error", err)
-		}
-	}
-	// a joined launch is not ours to finish: other reporters may still be writing to it
-	if r.joined != nil {
-		return
-	}
-	if err := r.finishLaunch(ctx, gorppkg.Statuses.Interrupted, endTime); err != nil {
-		slog.Warn("unable to finish interrupted launch", "error", err)
+	// the error includes the reporting errors not returned yet, among them the one that got us here
+	err := r.launch.Abort(ctx, gorppkg.Statuses.Interrupted, endTime)
+	switch {
+	case errors.Is(err, gorppkg.ErrLaunchNotFinished):
+		slog.Warn("unable to finish the interrupted launch", "error", err)
+	case err != nil:
+		slog.Debug("reporting errors while interrupting the launch", "error", err)
 	}
 }
 
@@ -364,6 +431,11 @@ func (r *reporter) begin(startTime time.Time) error {
 			r.joined.StartTime.Format(time.RFC3339Nano),
 		)
 	}
+	launch, err := r.session.AttachLaunch(r.joined.UUID)
+	if err != nil {
+		return err
+	}
+	r.launch = launch
 	return nil
 }
 
@@ -408,42 +480,34 @@ func (r *reporter) hasFailedTest(pkg, parent string) bool {
 // reopen makes a finished suite or test current again: a package or a test with subtests that runs
 // once more is not reported as a new item, its new results go under the item it has already (see
 // startTest). The item is finished again when the run ends.
-func (r *reporter) reopen(id string) {
-	if !slices.Contains(r.openItems, id) {
-		r.openItems = append(r.openItems, id)
+func (r *reporter) reopen(item *gorppkg.Item) {
+	if !slices.Contains(r.openItems, item) {
+		r.openItems = append(r.openItems, item)
 	}
 }
 
 // startPackage handles the "start" event of a package when empty packages are reported.
 func (r *reporter) startPackage(ev *testEvent) error {
 	// gotestsum --rerun-fails runs the package again for every test it reruns
-	if id, found := r.suites[ev.Package]; found && r.retries {
-		r.reopen(id)
+	if suite, found := r.suites[ev.Package]; found && r.retries {
+		r.reopen(suite)
 		return nil
 	}
-	_, err := r.startSuite(ev)
-	return err
+	r.startSuite(ev)
+	return nil
 }
 
-func (r *reporter) startSuite(ev *testEvent) (string, error) {
-	rs, err := r.client.StartTest(r.ctx, &openapi.StartTestItemRQ{
-		Name:       ev.Package,
-		StartTime:  ev.Time,
-		LaunchUuid: r.launchUUID,
-		HasStats:   openapi.PtrBool(true),
-		Type:       string(gorppkg.TestItemTypes.Suite),
-		Retry:      openapi.PtrBool(false),
+func (r *reporter) startSuite(ev *testEvent) *gorppkg.Item {
+	suite := r.launch.StartItem(nil, &openapi.StartTestItemRQ{
+		Name:      ev.Package,
+		StartTime: ev.Time,
+		HasStats:  openapi.PtrBool(true),
+		Type:      string(gorppkg.TestItemTypes.Suite),
+		Retry:     openapi.PtrBool(false),
 	})
-	if err != nil {
-		return "", err
-	}
-	id, err := entryID(rs)
-	if err != nil {
-		return "", err
-	}
-	r.suites[ev.Package] = id
-	r.openItems = append(r.openItems, id)
-	return id, nil
+	r.suites[ev.Package] = suite
+	r.openItems = append(r.openItems, suite)
+	return suite
 }
 
 // startTest starts a test as a STEP: ReportPortal counts executions (total, passed, failed, skipped)
@@ -466,23 +530,19 @@ func (r *reporter) startSuite(ev *testEvent) (string, error) {
 func (r *reporter) startTest(ev *testEvent) error {
 	testID := r.getTestName(ev)
 	parentTest, name := r.parentOf(ev)
-	parentID := r.tests[parentTest]
+	parent := r.tests[parentTest]
 	if parentTest == "" {
-		suiteID, found := r.suites[ev.Package]
+		suite, found := r.suites[ev.Package]
 		if !found {
 			if r.reportEmpty {
 				return fmt.Errorf("unable to find suiteID for package: %s", ev.Package)
 			}
-			var err error
-			suiteID, err = r.startSuite(ev)
-			if err != nil {
-				return err
-			}
+			suite = r.startSuite(ev)
 		} else if r.retries {
 			// the package runs again
-			r.reopen(suiteID)
+			r.reopen(suite)
 		}
-		parentID = suiteID
+		parent = suite
 	} else {
 		r.containers[parentTest] = true
 	}
@@ -496,7 +556,6 @@ func (r *reporter) startTest(ev *testEvent) error {
 	rq := &openapi.StartTestItemRQ{
 		Name:       name,
 		StartTime:  ev.Time,
-		LaunchUuid: r.launchUUID,
 		HasStats:   openapi.PtrBool(true),
 		UniqueId:   openapi.PtrString(testID),
 		CodeRef:    openapi.PtrString(testID),
@@ -513,19 +572,12 @@ func (r *reporter) startTest(ev *testEvent) error {
 			return nil
 		}
 		rq.Retry = openapi.PtrBool(true)
-		rq.RetryOf = openapi.PtrString(previous)
+		rq.RetryOf = openapi.PtrString(previous.UUID())
 	}
-	rs, err := r.client.StartChildTest(r.ctx, parentID, rq)
-	if err != nil {
-		return err
-	}
-	id, err := entryID(rs)
-	if err != nil {
-		return err
-	}
-	r.tests[testID] = id
+	test := r.launch.StartItem(parent, rq)
+	r.tests[testID] = test
 	r.parents[testID] = parentTest
-	r.openItems = append(r.openItems, id)
+	r.openItems = append(r.openItems, test)
 	return nil
 }
 
@@ -567,8 +619,8 @@ func (r *reporter) parentOf(ev *testEvent) (string, string) {
 
 // isRunning reports whether the test is started, not finished and not paused in t.Parallel().
 func (r *reporter) isRunning(test string) bool {
-	id, ok := r.tests[test]
-	return ok && !r.paused[test] && slices.Contains(r.openItems, id)
+	item, ok := r.tests[test]
+	return ok && !r.paused[test] && slices.Contains(r.openItems, item)
 }
 
 // hasRunningSubtest reports whether one of the test's direct subtests is running.
@@ -613,20 +665,17 @@ func (r *reporter) log(ev *testEvent) {
 	}
 
 	rq := &openapi.SaveLogRQ{
-		LaunchUuid: r.launchUUID,
-		Level:      openapi.PtrString(logLevelForOutputType(ev.OutputType)),
-		Time:       ev.Time,
-		Message:    openapi.PtrString(ev.Output),
+		Level:   openapi.PtrString(logLevelForOutputType(ev.OutputType)),
+		Time:    ev.Time,
+		Message: openapi.PtrString(ev.Output),
 	}
-	if itemUUID := r.logItemUUID(ev); itemUUID != "" {
-		rq.ItemUuid = openapi.PtrString(itemUUID)
-	}
+	item := r.logItem(ev)
 	r.releasePendingLog()
 	if canBeContinued(ev) {
-		r.pendingLog = rq
+		r.pendingLog, r.pendingLogItem = rq, item
 		return
 	}
-	r.addLog(rq)
+	r.addLog(item, rq)
 }
 
 // canBeContinued reports whether the output that follows ev may belong to the same log entry: the
@@ -641,31 +690,27 @@ func canBeContinued(ev *testEvent) bool {
 	}
 }
 
-// releasePendingLog hands the log that was held back for its continuation over to the batcher.
+// releasePendingLog hands the log that was held back for its continuation over to the session.
 func (r *reporter) releasePendingLog() {
 	if r.pendingLog != nil {
-		r.addLog(r.pendingLog)
-		r.pendingLog = nil
+		r.addLog(r.pendingLogItem, r.pendingLog)
+		r.pendingLog, r.pendingLogItem = nil, nil
 	}
 }
 
-// addLog queues a log. The batcher sends it in the background; a failure surfaces in finishLogs.
-func (r *reporter) addLog(rq *openapi.SaveLogRQ) {
-	if err := r.logs.Add(rq); err != nil {
-		slog.Error("unable to report log", "error", err)
+// addLog queues a log of the item, or of the launch if item is nil. The session sends it in the
+// background; a failure goes to fail.
+func (r *reporter) addLog(item *gorppkg.Item, rq *openapi.SaveLogRQ) {
+	if item != nil {
+		item.Log(rq)
+		return
 	}
-}
-
-// finishLogs sends the logs that are left and waits for all log batches. It returns the first
-// failure: a failed request, or logs the server answered but did not accept.
-func (r *reporter) finishLogs() error {
-	r.releasePendingLog()
-	return r.logs.Close()
+	r.launch.Log(rq)
 }
 
 // logBuildFailure reports the output of the failed build as one ERROR log of the package's suite. The
 // build events have no time, so the log gets the time of the package's "fail" event.
-func (r *reporter) logBuildFailure(ev *testEvent, suiteID string) {
+func (r *reporter) logBuildFailure(ev *testEvent, suite *gorppkg.Item) {
 	output := r.buildOutput[ev.FailedBuild]
 	if len(output) == 0 {
 		// the stream has no build output: `go test -json` before Go 1.24 printed it to stderr
@@ -678,18 +723,16 @@ func (r *reporter) logBuildFailure(ev *testEvent, suiteID string) {
 		)
 		return
 	}
-	r.addLog(&openapi.SaveLogRQ{
-		LaunchUuid: r.launchUUID,
-		ItemUuid:   openapi.PtrString(suiteID),
-		Level:      openapi.PtrString(gorppkg.LogLevelError),
-		Time:       ev.Time,
-		Message:    openapi.PtrString(strings.Join(output, "")),
+	suite.Log(&openapi.SaveLogRQ{
+		Level:   openapi.PtrString(gorppkg.LogLevelError),
+		Time:    ev.Time,
+		Message: openapi.PtrString(strings.Join(output, "")),
 	})
 }
 
-// logItemUUID returns the test the event belongs to, or the package's suite for package-level output.
-// An empty result attaches the log to the launch itself.
-func (r *reporter) logItemUUID(ev *testEvent) string {
+// logItem returns the test the event belongs to, or the package's suite for package-level output.
+// A nil result attaches the log to the launch itself.
+func (r *reporter) logItem(ev *testEvent) *gorppkg.Item {
 	if ev.Test == "" {
 		return r.suites[ev.Package]
 	}
@@ -716,77 +759,52 @@ func (r *reporter) startLaunch(startTime time.Time) error {
 			rq.RerunOf = openapi.PtrString(r.rerunOf)
 		}
 	}
-	launch, err := r.client.StartLaunch(r.ctx, rq)
-	if err != nil {
-		return err
-	}
-	// The id of the response is used for everything that follows, never rerunOf: for a rerun the
+	// The UUID of the response is used for everything that follows, never rerunOf: for a rerun the
 	// server answers with the UUID of the launch that is being rerun (ReportPortal 5.13.5+).
-	id, err := entryID(launch)
+	launch, err := r.session.StartLaunch(r.ctx, rq)
 	if err != nil {
 		return err
 	}
-	r.launchUUID = id
+	r.launch = launch
+	r.launchUUID = launch.UUID()
 	return nil
 }
 
-func (r *reporter) finishLaunch(
-	ctx context.Context,
-	status gorppkg.Status,
-	endTime time.Time,
-) error {
-	rs, err := r.client.FinishLaunch(ctx, r.launchUUID, &openapi.FinishExecutionRQ{
-		Status:  status.Ptr(),
-		EndTime: endTime,
-	})
-	if err == nil && rs != nil {
-		r.launchLink = rs.GetLink()
-	}
-	return err
-}
-
 func (r *reporter) finishTest(ev *testEvent, status gorppkg.Status) error {
-	testName := r.getTestName(ev)
-	testID := r.tests[testName]
+	test := r.tests[r.getTestName(ev)]
 	r.failedTests[testKey{ev.Package, ev.Test}] = status == gorppkg.Statuses.Failed
 	status = r.containerStatus(status, ev)
 
 	rq := &openapi.FinishTestItemRQ{
-		EndTime:    ev.Time,
-		Status:     status.Ptr(),
-		LaunchUuid: r.launchUUID,
+		EndTime: ev.Time,
+		Status:  status.Ptr(),
 	}
 	if status == gorppkg.Statuses.Skipped && !r.skippedIssue {
 		rq.Issue = gorppkg.NotIssue()
 	}
-	return r.finishItemRQ(r.ctx, testID, rq)
+	if test == nil {
+		// a test that finishes without having started: the stream is broken
+		return fmt.Errorf("unable to find the test to finish: %s", r.getTestName(ev))
+	}
+	r.finishItemRQ(test, rq)
+	return nil
 }
 
-// finishItem finishes a suite or a test. The item is not open anymore even if the request fails:
-// it must not be retried as interrupted.
-func (r *reporter) finishItem(
-	ctx context.Context,
-	id string,
-	endTime time.Time,
-	status gorppkg.Status,
-) error {
-	return r.finishItemRQ(ctx, id, &openapi.FinishTestItemRQ{
-		EndTime:    endTime,
-		Status:     status.Ptr(),
-		LaunchUuid: r.launchUUID,
+// finishItem finishes a suite or a test.
+func (r *reporter) finishItem(item *gorppkg.Item, endTime time.Time, status gorppkg.Status) {
+	r.finishItemRQ(item, &openapi.FinishTestItemRQ{
+		EndTime: endTime,
+		Status:  status.Ptr(),
 	})
 }
 
-func (r *reporter) finishItemRQ(
-	ctx context.Context,
-	id string,
-	rq *openapi.FinishTestItemRQ,
-) error {
-	r.openItems = slices.DeleteFunc(r.openItems, func(open string) bool { return open == id })
-
-	_, err := r.client.FinishTest(ctx, id, rq)
-
-	return err
+// finishItemRQ queues the finish of an item, which is not open from here on.
+func (r *reporter) finishItemRQ(item *gorppkg.Item, rq *openapi.FinishTestItemRQ) {
+	r.openItems = slices.DeleteFunc(
+		r.openItems,
+		func(open *gorppkg.Item) bool { return open == item },
+	)
+	item.Finish(rq)
 }
 
 func (r *reporter) finish(ev *testEvent, status gorppkg.Status) error {
@@ -813,19 +831,16 @@ func (r *reporter) containerStatus(status gorppkg.Status, ev *testEvent) gorppkg
 func (r *reporter) finishSuite(ev *testEvent, status gorppkg.Status) error {
 	r.failedPackages[ev.Package] = status == gorppkg.Statuses.Failed
 	status = r.containerStatus(status, ev)
-	suiteID, found := r.suites[ev.Package]
+	suite, found := r.suites[ev.Package]
 	if ev.FailedBuild != "" {
 		// The package was not built, so no test has run and, unless empty packages are reported, there
 		// is no suite yet. The failure must not get lost: the suite is reported with the build output.
 		if !found {
-			var err error
-			if suiteID, err = r.startSuite(ev); err != nil {
-				return err
-			}
+			suite = r.startSuite(ev)
 		}
-		r.logBuildFailure(ev, suiteID)
-
-		return r.finishItem(r.ctx, suiteID, ev.Time, status)
+		r.logBuildFailure(ev, suite)
+		r.finishItem(suite, ev.Time, status)
+		return nil
 	}
 	if !found {
 		// the package had no tests (or, for "skip", no test files), so no suite was started and
@@ -836,5 +851,6 @@ func (r *reporter) finishSuite(ev *testEvent, status gorppkg.Status) error {
 		return fmt.Errorf("unable to find suiteID for package: %s", ev.Package)
 	}
 
-	return r.finishItem(r.ctx, suiteID, ev.Time, status)
+	r.finishItem(suite, ev.Time, status)
+	return nil
 }

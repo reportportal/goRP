@@ -644,6 +644,54 @@ func TestSession_AbortReopensContainers(t *testing.T) {
 	assert.Equal(t, "INTERRUPTED", finishes[4].Status)
 }
 
+func TestSession_AbortItemsLeavesTheLaunchToItsOwner(t *testing.T) {
+	t.Parallel()
+	rp := newFakeRP(t)
+	var suiteFinishes atomic.Int32
+	c := rp.client(t)
+	s := NewSession(c, sessionNoTimer)
+	l, err := s.StartLaunch(t.Context(), launchRQ("launch"))
+	require.NoError(t, err)
+	suite := l.StartItem(nil, itemRQ("suite"))
+	done := l.StartItem(suite, itemRQ("done"))
+	done.Finish(finishRQ(Statuses.Passed))
+	running := l.StartItem(suite, itemRQ("running"))
+	require.NoError(t, s.Flush(t.Context()))
+	rp.set(func() {
+		rp.onFinish = func(w http.ResponseWriter, r *http.Request, body map[string]any) bool {
+			if r.PathValue("id") == suite.UUID() && suiteFinishes.Add(1) == 1 {
+				return failWith(http.StatusServiceUnavailable)(w, r, body)
+			}
+			return false
+		}
+	})
+
+	// the suite gets a 503: AbortItems stops there, and never finishes the launch
+	err = l.AbortItems(t.Context(), Statuses.Stopped, time.Now())
+	var httpErr *HTTPError
+	require.ErrorAs(t, err, &httpErr)
+	assert.Equal(t, http.StatusServiceUnavailable, httpErr.StatusCode)
+	assert.NotErrorIs(t, err, ErrLaunchNotFinished, "the launch is not the business of AbortItems")
+	requireStopped(t, s)
+	assert.Empty(t, rp.launchFinished())
+	finishes := rp.finishedItems()
+	require.Len(t, finishes, 2, "done (PASSED), then running; the suite failed")
+	assert.Equal(t, running.UUID(), finishes[1].UUID)
+	assert.Equal(t, "STOPPED", finishes[1].Status)
+
+	// the suite stayed open: the next call finishes it, still not the launch
+	require.NoError(t, l.AbortItems(t.Context(), Statuses.Stopped, time.Now()))
+	finishes = rp.finishedItems()
+	require.Len(t, finishes, 3)
+	assert.Equal(t, suite.UUID(), finishes[2].UUID)
+	assert.Empty(t, rp.launchFinished())
+
+	// the owner finishes the launch itself
+	_, err = c.FinishLaunch(t.Context(), l.UUID(), finishLaunchRQ(Statuses.Stopped))
+	require.NoError(t, err)
+	require.Len(t, rp.launchFinished(), 1)
+}
+
 func TestSession_AttachedLaunchIsNeverFinished(t *testing.T) {
 	t.Parallel()
 	rp := newFakeRP(t)

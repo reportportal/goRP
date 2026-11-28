@@ -598,29 +598,9 @@ func (l *Launch) Abort(ctx context.Context, status Status, endTime time.Time) er
 	s := l.s
 	s.abortMu.Lock()
 	defer s.abortMu.Unlock()
-	errs := []error{s.shutdown(ctx, true)}
-
-	s.mu.Lock()
-	s.droppedOps, s.droppedLogs = 0, 0
-	s.mu.Unlock()
-
-	for _, it := range s.openItems() {
-		_, err := s.client.FinishTest(ctx, it.uuid, &openapi.FinishTestItemRQ{
-			EndTime:    endTime,
-			Status:     status.Ptr(),
-			LaunchUuid: l.uuid,
-		})
-		if err == nil {
-			s.removeOpen(it)
-			continue
-		}
-		err = fmt.Errorf("finish item %q (%s): %w", it.name, it.uuid, err)
-		if classifyResult(ctx, err) == breakerFailure || ctx.Err() != nil {
-			return errors.Join(append(errs, ErrLaunchNotFinished, err, s.takeErrors())...)
-		}
-		// answered: trying again can't help
-		s.removeOpen(it)
-		errs = append(errs, err)
+	errs, stopped := l.abortItems(ctx, status, endTime)
+	if stopped != nil {
+		return errors.Join(append(errs, ErrLaunchNotFinished, stopped, s.takeErrors())...)
 	}
 
 	s.mu.Lock()
@@ -643,6 +623,54 @@ func (l *Launch) Abort(ctx context.Context, status Status, endTime time.Time) er
 		}
 	}
 	return errors.Join(append(errs, s.takeErrors())...)
+}
+
+// AbortItems is Launch.Abort without the finish of the launch, for an owner that finishes the launch
+// itself, with ReportingClient.FinishLaunch and a time budget of its own: a server that hangs on the
+// items then can't use up the time the launch needs. Like Abort, it stops at the first request that
+// gets no answer (or a 5xx); the items not finished yet stay open, a later Abort or AbortItems tries
+// them again.
+func (l *Launch) AbortItems(ctx context.Context, status Status, endTime time.Time) error {
+	s := l.s
+	s.abortMu.Lock()
+	defer s.abortMu.Unlock()
+	errs, stopped := l.abortItems(ctx, status, endTime)
+	return errors.Join(append(errs, stopped, s.takeErrors())...)
+}
+
+// abortItems is the part of Abort before the launch finish. It returns the errors so far and the
+// error of the request it stopped at, nil when it finished the open set. The caller holds s.abortMu.
+func (l *Launch) abortItems(
+	ctx context.Context,
+	status Status,
+	endTime time.Time,
+) ([]error, error) {
+	s := l.s
+	errs := []error{s.shutdown(ctx, true)}
+
+	s.mu.Lock()
+	s.droppedOps, s.droppedLogs = 0, 0
+	s.mu.Unlock()
+
+	for _, it := range s.openItems() {
+		_, err := s.client.FinishTest(ctx, it.uuid, &openapi.FinishTestItemRQ{
+			EndTime:    endTime,
+			Status:     status.Ptr(),
+			LaunchUuid: l.uuid,
+		})
+		if err == nil {
+			s.removeOpen(it)
+			continue
+		}
+		err = fmt.Errorf("finish item %q (%s): %w", it.name, it.uuid, err)
+		if classifyResult(ctx, err) == breakerFailure || ctx.Err() != nil {
+			return errs, err
+		}
+		// answered: trying again can't help
+		s.removeOpen(it)
+		errs = append(errs, err)
+	}
+	return errs, nil
 }
 
 // UUID is the UUID of the item, chosen by the client when the item was started.

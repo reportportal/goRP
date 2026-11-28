@@ -11,7 +11,8 @@ import (
 	"github.com/reportportal/goRP/v5/pkg/gorp"
 )
 
-const httpTimeout = 30 * time.Second
+// httpTimeout bounds one HTTP request (one attempt). A variable so tests can shorten it.
+var httpTimeout = 30 * time.Second
 
 // NewReportingClient builds a goRP ReportingClient that authenticates with an API key.
 // endpoint may carry a trailing slash or "/api" suffix; both are stripped.
@@ -27,9 +28,8 @@ func NewReportingClient(
 
 	option := func() *http.Client {
 		c := auth()
-		if c.Timeout == 0 {
-			c.Timeout = httpTimeout
-		}
+		// the client of WithApiKeyAuth has gorp's default timeout (the same 30 s): set ours
+		c.Timeout = httpTimeout
 		if debug && currentLogger() != nil {
 			c.Transport = &loggingTransport{next: c.Transport}
 		}

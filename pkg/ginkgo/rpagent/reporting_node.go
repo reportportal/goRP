@@ -270,20 +270,39 @@ func setupExitHandlers() {
 // workerRetry repeats a start or finish of a worker that failed for a reason that may pass (no
 // answer, a 5xx, 429), as the agent did before it reported through a session. Logs are never
 // repeated: ReportPortal would store them twice.
-var workerRetry = gorp.WithRetry(gorp.RetryPolicy{MaxRetries: 2, MinWait: 200 * time.Millisecond})
+var workerRetry = gorp.WithRetry(workerRetryPolicy)
 
-// reportFlushTimeout bounds how long a hook waits for what was reported. After a Flush the session
-// keeps sending; it stops for good once ReportPortal stops answering.
-const reportFlushTimeout = 30 * time.Second
+// workerRetryPolicy is the policy of workerRetry. MaxWait is gorp's default, spelled out for
+// requestBudget.
+var workerRetryPolicy = gorp.RetryPolicy{
+	MaxRetries: 2,
+	MinWait:    200 * time.Millisecond,
+	MaxWait:    10 * time.Second,
+}
+
+// requestBudget is the longest one start or finish of a worker takes with its retries: every attempt
+// its HTTP timeout and every pause the longest the policy allows (a Retry-After may ask for it), 110 s
+// with the defaults.
+func requestBudget() time.Duration {
+	p := workerRetryPolicy
+	return time.Duration(p.MaxRetries+1)*httpTimeout + time.Duration(p.MaxRetries)*p.MaxWait
+}
+
+// reportFlushTimeout bounds how long a hook waits for what was reported: one request with all its
+// retries, so that a request whose first attempt hangs is still sent before a worker that is not the
+// first exits after its last spec. After a Flush the session keeps sending; it stops for good once
+// ReportPortal stops answering (3 requests in a row failed every attempt, so a hook waits at most
+// that long and the breaker opens after at most 3 such waits in total).
+func reportFlushTimeout() time.Duration { return requestBudget() }
 
 // flushReports waits, bounded by reportFlushTimeout, for what the listener has queued (Flush), or
 // sends it and stops the listener (Close). Its errors were logged already when they happened;
 // only running out of time is logged here.
 func flushReports(flush func(context.Context) error) {
-	ctx, cancel := context.WithTimeout(context.Background(), reportFlushTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), reportFlushTimeout())
 	defer cancel()
 	if err := flush(ctx); errors.Is(err, context.DeadlineExceeded) {
-		log.Printf("WARNING: ReportPortal did not take the reports within %s", reportFlushTimeout)
+		log.Printf("WARNING: ReportPortal did not take the reports within %s", reportFlushTimeout())
 	}
 }
 

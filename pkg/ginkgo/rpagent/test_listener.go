@@ -72,6 +72,8 @@ type TestListener struct {
 	// items are the items this process started and has not finished yet, by UUID. Any other UUID
 	// (a suite of the wrapper, a container another worker created) is reported to as a handle.
 	items map[string]*gorp.Item
+	// pending are the UUIDs of shared items whose start outlived its wait, by key, see StartShared
+	pending map[string]string
 }
 
 // NewTestListener attaches a reporting session to the launch launchUuid, which the wrapper owns:
@@ -81,7 +83,8 @@ func NewTestListener(client *gorp.ReportingClient, launchUuid, launchName string
 		session: gorp.NewSession(client, gorp.WithErrorHandler(func(err error) {
 			log.Printf("WARNING: ReportPortal: %v", err)
 		})),
-		items: map[string]*gorp.Item{},
+		items:   map[string]*gorp.Item{},
+		pending: map[string]string{},
 	}
 	l, err := tl.session.AttachLaunch(launchUuid)
 	if err != nil {
@@ -205,6 +208,53 @@ func (tl *TestListener) StartAndWait(ctx context.Context, item StartItem) string
 		return ""
 	}
 	return id
+}
+
+// StartShared starts an item that other processes report under (a container), for the cache key
+// key, and waits at most wait for ReportPortal to answer its start. It returns the UUID once the start
+// was answered, and "" when the item was not started.
+//
+// When the wait ends first, the start is still under way (retries, a queue behind a slow request).
+// StartShared then returns "" too, so the UUID is not given to other processes before the server
+// has the item, but it keeps the item as pending under key: PendingShared returns it, so that this
+// process reports under it, and the next StartShared for key waits for that item again instead of
+// starting a second one.
+func (tl *TestListener) StartShared(key string, wait time.Duration, item StartItem) string {
+	tl.mu.Lock()
+	id := tl.pending[key]
+	tl.mu.Unlock()
+	if id == "" {
+		if id = tl.Start(item); id == "" {
+			return ""
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), wait)
+	defer cancel()
+	err := tl.item(id).Wait(ctx)
+	tl.mu.Lock()
+	defer tl.mu.Unlock()
+	switch {
+	case err == nil:
+		delete(tl.pending, key)
+		return id
+	case err == ctx.Err(): //nolint:errorlint // Wait returns ctx.Err() itself when the wait ended first
+		tl.pending[key] = id
+		log.Printf("WARNING: %q is still being started in ReportPortal after %s; "+
+			"only this process reports under it for now", item.Name, wait)
+		return ""
+	default:
+		delete(tl.pending, key)
+		log.Printf("WARNING: %q was not started in ReportPortal: %v", item.Name, err)
+		return ""
+	}
+}
+
+// PendingShared returns the UUID of the item StartShared keeps as pending under key, or "".
+func (tl *TestListener) PendingShared(key string) string {
+	tl.mu.Lock()
+	defer tl.mu.Unlock()
+	return tl.pending[key]
 }
 
 // notIssueType is the issue type that tells ReportPortal a skipped or failed item is not a

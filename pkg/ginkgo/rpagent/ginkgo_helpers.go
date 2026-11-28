@@ -1,7 +1,6 @@
 package rpagent
 
 import (
-	"context"
 	"fmt"
 	"log"
 	"strings"
@@ -59,18 +58,22 @@ func ProcessSpecWithHierarchyAndReturnIDs(
 		// The cache key stays launch-specific (it embeds the parent's ID); the item's
 		// reported identity is run-independent.
 		identity := ib.container(spec.ContainerHierarchyTexts, spec.ContainerHierarchyLocs, i)
-		id, err := ccm.GetOrCreate(fmt.Sprintf("%s:%s", currentParent, container), func() string {
+		key := fmt.Sprintf("%s:%s", currentParent, container)
+		id, err := ccm.GetOrCreate(key, func() string {
 			// Other workers report under this container as soon as its ID is in the cache, so
 			// the ID is published only once ReportPortal has answered the start.
-			ctx, cancel := context.WithTimeout(context.Background(), httpTimeout)
-			defer cancel()
-			return listener.StartAndWait(ctx, StartItem{
+			return listener.StartShared(key, containerStartWait, StartItem{
 				Name:     container,
 				ParentID: currentParent,
 				Type:     gorp.TestItemTypes.Test,
 				Identity: identity,
 			})
 		})
+		if pending := listener.PendingShared(key); id == "" && pending != "" {
+			// still being started: this process reports under it (its session sends the children
+			// after it), and the spec results bring it to the wrapper, which finishes it
+			id, err = pending, nil
+		}
 		if err != nil {
 			// Reporting must never kill the test process. Log the error and
 			// fall back to the parent ID so the spec still runs.
@@ -142,3 +145,7 @@ func tagLabels(labels []string) []string {
 	}
 	return out
 }
+
+// containerStartWait bounds the wait for the start of a container, see TestListener.StartShared:
+// one request with all its retries. A variable so tests can shorten it.
+var containerStartWait = requestBudget()

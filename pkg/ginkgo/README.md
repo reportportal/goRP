@@ -310,7 +310,7 @@ A failure that happened after a spec's main failure (a cleanup node that failed 
 
 ### Network Resilience (Retries)
 
-The agent and the wrapper report through a `gorp.Session` (goRP's reporting layer): each process sends its item starts, finishes and logs in the order they were made, in the background, and a test process waits at the end of every spec (up to 30 s) until that spec is sent, because in a parallel run only process 1 gets to Ginkgo's `ReportAfterSuite`.
+The agent and the wrapper report through a `gorp.Session` (goRP's reporting layer): each process sends its item starts, finishes and logs in the order they were made, in the background, and a test process waits at the end of every spec (up to 110 s, one request with all its retries) until that spec is sent, because in a parallel run only process 1 gets to Ginkgo's `ReportAfterSuite`.
 
 While specs run, a test process repeats a start or finish of a test item that failed for a reason that may pass, up to **3 attempts** with exponential backoff and jitter (200 ms base). The `ginkgo-rp` wrapper's own calls (creating the launch and suites, finishing containers, suites and the launch) are single attempts.
 

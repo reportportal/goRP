@@ -1,6 +1,7 @@
 package rpagent
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -358,5 +359,85 @@ func TestHierarchySurvivesContainerStartFailure(t *testing.T) {
 	// The container could not be created: the spec is reported under the suite instead.
 	if len(ids.ContainerIDs) != 1 || ids.ContainerIDs[0] != "suite-1" {
 		t.Fatalf("ContainerIDs = %v, want the suite in place of the container", ids.ContainerIDs)
+	}
+}
+
+// A container start that outlives the wait for it is not started a second time by the next spec:
+// both specs report under the one item, so the wrapper finishes it with their results. Before, the
+// first spec fell back to the suite and the second started another "Describe X" nobody finished.
+func TestHierarchyReusesAContainerStartThatOutlivedItsWait(t *testing.T) {
+	isolatedTemp(t)
+	defer func(d time.Duration) { containerStartWait = d }(containerStartWait)
+	containerStartWait = 100 * time.Millisecond
+
+	var mu sync.Mutex
+	stored := map[string][]string{}
+	var first atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/item") {
+			var rq struct{ Name, UUID string }
+			_ = json.NewDecoder(r.Body).Decode(&rq)
+			if rq.Name == "Describe X" && first.CompareAndSwap(false, true) {
+				time.Sleep(300 * time.Millisecond) // answered after both waits ended
+			}
+			mu.Lock()
+			stored[rq.Name] = append(stored[rq.Name], rq.UUID)
+			mu.Unlock()
+			writeJSON(w, `{"id":"`+rq.UUID+`"}`)
+			return
+		}
+		writeJSON(w, `{}`)
+	}))
+	t.Cleanup(srv.Close)
+	tl := NewTestListener(NewReportingClient(srv.URL, "proj", "k", false), "launch-1", "L")
+	t.Cleanup(func() { _ = tl.Close(context.Background()) })
+	ccm := &ContainerCacheManager{sessionID: "b3"}
+
+	a := ProcessSpecWithHierarchyAndReturnIDs(
+		tl,
+		specIn([]string{"Describe X"}, "a"),
+		"suite-b3",
+		ccm,
+		nil,
+	)
+	b := ProcessSpecWithHierarchyAndReturnIDs(
+		tl,
+		specIn([]string{"Describe X"}, "b"),
+		"suite-b3",
+		ccm,
+		nil,
+	)
+	flush(t, tl)
+	// answered now: the next spec publishes the container to the other workers
+	c := ProcessSpecWithHierarchyAndReturnIDs(
+		tl,
+		specIn([]string{"Describe X"}, "c"),
+		"suite-b3",
+		ccm,
+		nil,
+	)
+	flush(t, tl)
+	if tl.PendingShared("suite-b3:Describe X") != "" {
+		t.Error("the answered container is still pending")
+	}
+	resetContainerCache() // as another worker process: only the cache file is left
+	published, err := ccm.GetOrCreate("suite-b3:Describe X", func() string {
+		t.Error("another worker would start the container again")
+		return ""
+	})
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(stored["Describe X"]) != 1 {
+		t.Fatalf("Describe X started %d times: %v", len(stored["Describe X"]), stored["Describe X"])
+	}
+	id := stored["Describe X"][0]
+	if err != nil || published != id {
+		t.Fatalf("published %q (%v), want %s", published, err, id)
+	}
+	for _, ids := range []SpecHierarchyIDs{a, b, c} {
+		if len(ids.ContainerIDs) != 1 || ids.ContainerIDs[0] != id || ids.Template.ParentID != id {
+			t.Fatalf("spec %q is not under the container %s: %+v", ids.Template.Name, id, ids)
+		}
 	}
 }

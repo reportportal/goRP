@@ -494,3 +494,71 @@ func TestFinishContainersKeepsGoingWhenItemsAreRejected(t *testing.T) {
 		)
 	}
 }
+
+// A 503 on the finish of one suite doesn't keep abort from finishing the others: the wrapper used to
+// try every suite, and the session's AbortItems goes on after a transient failure too. The launch is
+// stopped last.
+func TestAbortTriesEverySuiteAfterATransientFailure(t *testing.T) {
+	var mu sync.Mutex
+	var order []string
+	names := map[string]string{}
+	failed := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/launch"):
+			_, _ = w.Write([]byte(`{"id":"L1"}`))
+		case r.Method == http.MethodPost:
+			var rq struct{ UUID, Name string }
+			_ = json.NewDecoder(r.Body).Decode(&rq)
+			names[rq.UUID] = rq.Name
+			_, _ = w.Write([]byte(`{"id":"` + rq.UUID + `"}`))
+		case strings.HasSuffix(r.URL.Path, "/finish"):
+			var rq struct{ Status string }
+			_ = json.NewDecoder(r.Body).Decode(&rq)
+			order = append(order, "launch:"+rq.Status)
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			name := names[r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]]
+			if !failed {
+				failed = true
+				order = append(order, name+":503")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			order = append(order, name+":200")
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+
+	client := rpagent.NewReportingClient(srv.URL, "proj", "k", false)
+	launch, err := newReportingSession(client).StartLaunch(
+		context.Background(),
+		&openapi.StartLaunchRQ{Name: "l", StartTime: time.Now()},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rl := &rpLaunch{client: client, launch: launch, suites: map[string]*gorp.Item{}}
+	for _, n := range []string{"suite-a", "suite-b", "suite-c"} {
+		it := launch.StartItem(
+			nil,
+			&openapi.StartTestItemRQ{Name: n, StartTime: time.Now(), Type: "SUITE"},
+		)
+		if err := it.Wait(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		rl.suites[n] = it
+	}
+	rl.abort(context.Background())
+
+	mu.Lock()
+	defer mu.Unlock()
+	want := []string{"suite-c:503", "suite-b:200", "suite-a:200", "launch:STOPPED"}
+	if !reflect.DeepEqual(order, want) {
+		t.Fatalf("requests = %v, want %v", order, want)
+	}
+}

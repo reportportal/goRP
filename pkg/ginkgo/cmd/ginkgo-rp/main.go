@@ -478,10 +478,11 @@ func newReportingSession(client *gorp.ReportingClient) *gorp.Session {
 // It is the last resort, so it is bounded (stopLaunchTimeout) and ctx can cut it short. The suites
 // get two thirds of the time, and the launch is tried even when they failed: a hanging server
 // cannot also eat the time the launch itself needs. AbortItems drops what the session still has
-// queued and gives its logs at most 2 s; its error (suites not stopped, logs not sent) is only a
-// warning and never says anything about the launch, so the launch finish is always sent, here,
-// with the client: the session leaves it to its owner, and Launch.Finish after an abort sends
-// nothing (gorp.ErrSessionClosed).
+// queued and gives its logs at most 2 s; then it tries every open suite, also after one got no
+// answer or a 5xx, and gives up after 3 such failures in a row or when its time is up. Its error
+// (suites not stopped, logs not sent) is only a warning and never says anything about the launch,
+// so the launch finish is always sent, here, with the client: the session leaves it to its owner,
+// and Launch.Finish after an abort sends nothing (gorp.ErrSessionClosed).
 func (r *rpLaunch) abort(ctx context.Context) {
 	stopped := gorp.Statuses.Stopped
 	itemsCtx, cancelItems := context.WithTimeout(ctx, stopLaunchTimeout*2/3)

@@ -36,6 +36,7 @@ A Go CLI tool (`gorp`) and library (`pkg/gorp`) for [ReportPortal](https://repor
 | File | Contents |
 |------|----------|
 | `client.go` | `Client` — embeds generated OpenAPI client + launch helpers; `ClientOption`, `WithApiKeyAuth` |
+| `options.go` | `Option` (variadic settings of `NewClient`/`NewReportingClient`), `WithResponseMiddleware` |
 | `reporting_client.go` | `ReportingClient` — v2 reporting API (launches, test items, logs) via Resty |
 | `launches.go` | Launch list/merge helpers (Resty, `/api/v1/…`) |
 | `errors.go` | `HTTPError` (status, ReportPortal error code and message, OAuth error, raw body), sentinels `ErrUnauthorized`/`ErrForbidden`/`ErrNotFound`/`ErrNotAPIResponse`, `OpenAPIErrorMiddleware`, `ChainResponseMiddleware`, the Resty error handler |
@@ -47,6 +48,7 @@ A Go CLI tool (`gorp`) and library (`pkg/gorp`) for [ReportPortal](https://repor
 | `multipart.go` | `Multipart` interface + `FileMultipart`/`ReaderMultipart` |
 | `log_batcher.go` | `LogBatcher` (flush by count, size, attachments and timer), `LogBatchEntry`, `LogBatchError` |
 | `model_api.go`, `model_enums.go` | Hand-written request/response types, `Statuses`, `TestItemTypes`, `LaunchModes`, log levels |
+| `model_parse.go` | `ParseLaunchMode`, `ParseItemType`, `ParseStatus` |
 
 ### CLI command tree
 

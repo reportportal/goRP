@@ -31,6 +31,10 @@ var (
 // the rest is only counted, so that a dead server doesn't grow the memory.
 const sessionKeptErrors = 32
 
+// defaultAbortLogWait is how long Launch.Abort waits for the log requests under way and the logs the
+// batcher holds before it cancels them, see Launch.Abort.
+const defaultAbortLogWait = 2 * time.Second
+
 // SessionOption configures a Session, see NewSession.
 type SessionOption func(*sessionOptions)
 
@@ -105,9 +109,9 @@ type Session struct {
 	opts    sessionOptions
 	breaker breaker
 
-	// ctx is canceled when the session ends abruptly (the breaker opened, the ctx of Close ended): the
-	// requests under way fail at once. opCtx, of the requests of the worker, is canceled with it and
-	// also by Abort, which still sends the logs the batcher holds.
+	// ctx is canceled when the session ends abruptly (the breaker opened, the ctx of Close ended, the
+	// logs had their abortLogWait in Abort): the requests under way fail at once. opCtx, of the
+	// requests of the worker, is canceled with it and also at the start of Abort.
 	ctx      context.Context //nolint:containedctx // the context of the requests of the session
 	cancel   context.CancelFunc
 	opCtx    context.Context //nolint:containedctx // the context of the requests of the worker
@@ -115,8 +119,11 @@ type Session struct {
 
 	batcher    *LogBatcher
 	workerDone chan struct{}
-	// abortMu makes concurrent Abort calls run one after the other: they share the open set
-	abortMu sync.Mutex
+	// abortLogWait bounds the wait of Abort for the logs, see defaultAbortLogWait
+	abortLogWait time.Duration
+	// endMu makes Launch.Finish and Launch.Abort run one after the other: they share the open set and
+	// the state of the launch
+	endMu sync.Mutex
 
 	mu        sync.Mutex
 	launch    *Launch
@@ -152,13 +159,14 @@ func NewSession(c *ReportingClient, opts ...SessionOption) *Session {
 		}
 	}
 	return &Session{
-		client:     c,
-		opts:       o,
-		breaker:    breaker{threshold: o.breakerThreshold},
-		workerDone: make(chan struct{}),
-		wake:       make(chan struct{}, 1),
-		space:      make(chan struct{}),
-		open:       map[*Item]uint64{},
+		client:       c,
+		opts:         o,
+		breaker:      breaker{threshold: o.breakerThreshold},
+		workerDone:   make(chan struct{}),
+		abortLogWait: defaultAbortLogWait,
+		wake:         make(chan struct{}, 1),
+		space:        make(chan struct{}),
+		open:         map[*Item]uint64{},
 	}
 }
 
@@ -223,7 +231,16 @@ func (s *Session) StartLaunch(ctx context.Context, rq *openapi.StartLaunchRQ) (*
 	}
 
 	l := &Launch{s: s, uuid: rs.GetId()}
-	s.begin(l)
+	if err := s.begin(l); err != nil {
+		// the server has the launch, but nothing reports into it: the caller may finish it with the client
+		return nil, fmt.Errorf(
+			"start launch %q: the session was closed while the launch was started, launch %s is left: %w: %w",
+			body.Name,
+			l.uuid,
+			err,
+			ErrLaunchNotFinished,
+		)
+	}
 	return l, nil
 }
 
@@ -238,7 +255,9 @@ func (s *Session) AttachLaunch(uuid string) (*Launch, error) {
 		return nil, err
 	}
 	l := &Launch{s: s, uuid: uuid, attached: true}
-	s.begin(l)
+	if err := s.begin(l); err != nil {
+		return nil, err
+	}
 	return l, nil
 }
 
@@ -256,22 +275,23 @@ func (s *Session) reserveLaunch() error {
 	return nil
 }
 
-// begin starts the worker and the batcher for the launch.
-func (s *Session) begin(l *Launch) {
+// begin starts the worker and the batcher for the launch. It fails with ErrSessionClosed when Close
+// came while the launch was started: Close has returned already, so no goroutine may start.
+func (s *Session) begin(l *Launch) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.launching = false
+	if s.closed {
+		return ErrSessionClosed
+	}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	s.opCtx, s.opCancel = context.WithCancel(s.ctx)
 	s.batcher = NewLogBatcher(s.ctx, s.client, s.opts.logBatching)
 	s.batcher.begin = s.breaker.generation
 	s.batcher.observe = s.observeBatch
-
-	s.mu.Lock()
 	s.launch = l
-	s.launching = false
-	// closed while the launch was started: the worker stops at once
-	s.stopping = s.closed
-	s.mu.Unlock()
-
 	go s.work()
+	return nil
 }
 
 // started reports whether StartLaunch or AttachLaunch succeeded.
@@ -337,7 +357,8 @@ func (s *Session) Close(ctx context.Context) error {
 }
 
 // shutdown stops accepting operations and waits for the worker to stop, with abort after dropping the
-// queue and canceling the request under way. When ctx ends first, the session is canceled.
+// queue and canceling the request under way; the logs then get abortLogWait. When ctx ends first,
+// the session is canceled.
 func (s *Session) shutdown(ctx context.Context, abort bool) error {
 	s.mu.Lock()
 	s.closed = true
@@ -354,12 +375,29 @@ func (s *Session) shutdown(ctx context.Context, abort bool) error {
 	s.signal()
 	s.mu.Unlock()
 
+	var logsWaited <-chan time.Time
 	if abort {
 		s.opCancel()
+		// the worker must not wait for a slot of the batcher behind log requests that hang
+		s.batcher.detach()
 		s.drop(dropped, false)
+		timer := time.NewTimer(s.abortLogWait)
+		defer timer.Stop()
+		logsWaited = timer.C
+	}
+	// done already: an expired ctx changes nothing
+	select {
+	case <-s.workerDone:
+		return nil
+	default:
 	}
 	select {
 	case <-s.workerDone:
+		return nil
+	case <-logsWaited:
+		// the logs had their time: the rest is canceled and counted, see Launch.Abort
+		s.cancel()
+		<-s.workerDone
 		return nil
 	case <-ctx.Done():
 		s.cancel()
@@ -532,7 +570,8 @@ func (l *Launch) log(it *Item, rq *openapi.SaveLogRQ, files []Multipart) {
 }
 
 // Finish closes the session (see Session.Close) and finishes the launch. The finish is sent even if
-// items or logs failed; their errors are returned with the result.
+// items or logs failed; their errors are returned with the result. Once the launch is finished, or
+// Launch.Abort was called, Finish sends nothing and returns ErrSessionClosed.
 //
 // The launch is not finished when ctx ended before everything was sent, when the breaker is open or
 // when the finish request fails: the error then matches ErrLaunchNotFinished, and the caller decides
@@ -550,9 +589,31 @@ func (l *Launch) Finish(
 		return nil, errors.Join(ErrLaunchAttached, closeErr)
 	}
 
+	// not under endMu while the queue drains: Abort must be able to stop that
+	s.endMu.Lock()
+	defer s.endMu.Unlock()
 	s.mu.Lock()
-	broken := s.broken
+	broken, aborted, finished := s.broken, s.aborted, l.finished
 	s.mu.Unlock()
+	switch {
+	case finished:
+		return nil, errors.Join(
+			fmt.Errorf(
+				"finish launch %s: the launch is finished already: %w",
+				l.uuid,
+				ErrSessionClosed,
+			),
+			closeErr,
+		)
+	case aborted:
+		return nil, errors.Join(
+			fmt.Errorf(
+				"finish launch %s: the session was aborted, Launch.Abort finishes the launch: %w",
+				l.uuid, ErrSessionClosed,
+			),
+			closeErr,
+		)
+	}
 	if broken || ctx.Err() != nil {
 		errs := []error{ErrLaunchNotFinished, closeErr}
 		if broken && !errors.Is(closeErr, ErrBreakerOpen) {
@@ -587,22 +648,32 @@ func (l *Launch) Finish(
 
 // Abort ends the reporting of a run that did not end normally (a signal, a reporting error, a
 // Finish that returned ErrLaunchNotFinished): it drops what is queued and not sent yet, cancels the
-// request under way, sends the logs the batcher holds and closes the session. Then, from the calling
-// goroutine, it finishes with status and endTime the items the session started and did not finish,
-// innermost first, and the launch, unless it is attached or finished already.
+// request under way and closes the session. The log requests under way and the logs the batcher holds
+// get a short time (2 s, less if ctx ends first) to be sent; then they are canceled, so that a log
+// endpoint that hangs doesn't hold up the rest. Then, from the calling goroutine, it finishes with
+// status and endTime the items the session started and did not finish, innermost first, and the
+// launch, unless it is attached or finished already.
 //
 // Dropped operations are not reported as errors: the items they concern are finished with status.
-// Abort stops at the first request that gets no answer (or a 5xx): the error then matches
-// ErrLaunchNotFinished. It may be called after Close or a failed Finish, and more than once.
+// Logs that were not sent are counted in one error that matches ErrSessionClosed (ErrBreakerOpen with
+// the breaker open). Abort stops at the first request that gets no answer (or a 5xx): the error then
+// matches ErrLaunchNotFinished. It may be called after Close or a failed Finish, and more than once;
+// a Finish that runs at the same time waits for it and sends nothing.
 func (l *Launch) Abort(ctx context.Context, status Status, endTime time.Time) error {
 	s := l.s
-	s.abortMu.Lock()
-	defer s.abortMu.Unlock()
+	// before endMu: a Finish that waits for the queue to drain is released by the drop
 	errs := []error{s.shutdown(ctx, true)}
+	s.endMu.Lock()
+	defer s.endMu.Unlock()
 
+	reason := s.dropReason()
 	s.mu.Lock()
+	logs := s.droppedLogs
 	s.droppedOps, s.droppedLogs = 0, 0
 	s.mu.Unlock()
+	if logs > 0 {
+		errs = append(errs, fmt.Errorf("%d logs were not sent: %w", logs, reason))
+	}
 
 	for _, it := range s.openItems() {
 		_, err := s.client.FinishTest(ctx, it.uuid, &openapi.FinishTestItemRQ{

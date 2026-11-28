@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	mathrand "math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/oauth2"
 
 	"github.com/reportportal/goRP/v5/pkg/openapi"
 )
@@ -920,4 +922,518 @@ func TestSession_FullQueueBlocksCallersUntilClosed(t *testing.T) {
 		t.Fatal("the caller is still blocked after Close")
 	}
 	requireStopped(t, s)
+}
+
+// clientWithTimeout is a client of the fake whose requests give up after d.
+func (f *fakeRP) clientWithTimeout(t *testing.T, d time.Duration) *ReportingClient {
+	t.Helper()
+	ctx := context.WithValue(t.Context(), oauth2.HTTPClient, &http.Client{Timeout: d})
+	return NewReportingClient(f.URL, "prj", WithApiKeyAuth(ctx, "key"))
+}
+
+func TestSession_AbortDoesNotWaitForLogsThatHang(t *testing.T) {
+	t.Parallel()
+	for name, batching := range map[string]LogBatcherOptions{
+		// the worker waits for a slot of the batcher
+		"worker": {MaxEntries: 1, MaxInFlight: 4, FlushInterval: -1},
+		// the flush timer waits for a slot, and Close for the timer
+		"timer": {MaxEntries: 100, MaxInFlight: 1, FlushInterval: time.Millisecond},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			rp := newFakeRP(t)
+			var logRequests atomic.Int32
+			rp.onLog = func(_ http.ResponseWriter, r *http.Request, _ map[string]any) bool {
+				logRequests.Add(1)
+				<-r.Context().Done()
+				return true
+			}
+			// far longer than the test may take: only Abort ends the log requests
+			s := NewSession(rp.clientWithTimeout(t, time.Minute), WithLogBatching(batching))
+			s.abortLogWait = 200 * time.Millisecond
+			l, err := s.StartLaunch(t.Context(), launchRQ("launch"))
+			require.NoError(t, err)
+			suite := l.StartItem(nil, itemRQ("suite"))
+			require.NoError(t, suite.Wait(t.Context()))
+			for i := range batching.MaxInFlight {
+				suite.Log(logRQ(fmt.Sprintf("under-way-%d", i)))
+			}
+			require.Eventually(
+				t,
+				func() bool { return logRequests.Load() == int32(batching.MaxInFlight) },
+				5*time.Second,
+				time.Millisecond,
+				"all slots are taken",
+			)
+			for i := range 20 {
+				suite.Log(logRQ(fmt.Sprintf("held-%d", i)))
+			}
+			time.Sleep(50 * time.Millisecond) // the worker or the timer waits for a slot now
+
+			start := time.Now()
+			err = l.Abort(context.Background(), Statuses.Interrupted, time.Now())
+			assert.Less(
+				t,
+				time.Since(start),
+				2*time.Second,
+				"Abort waits for the logs only briefly",
+			)
+			require.ErrorIs(t, err, ErrSessionClosed, "the logs that were not sent are counted")
+			require.NotErrorIs(t, err, ErrLaunchNotFinished)
+			assert.Contains(t, err.Error(), "logs were not sent")
+			requireStopped(t, s)
+
+			assert.EqualValues(
+				t,
+				batching.MaxInFlight,
+				logRequests.Load(),
+				"no log is sent once Abort runs",
+			)
+			finishes := rp.finishedItems()
+			require.Len(t, finishes, 1)
+			assert.Equal(t, "INTERRUPTED", finishes[0].Status)
+			require.Len(t, rp.launchFinished(), 1)
+			assert.Equal(t, "INTERRUPTED", rp.launchFinished()[0]["status"])
+		})
+	}
+}
+
+func TestLaunch_FinishTwiceSendsOneFinish(t *testing.T) {
+	t.Parallel()
+	rp := newFakeRP(t)
+	s := NewSession(rp.client(t), sessionNoTimer)
+	l, err := s.StartLaunch(t.Context(), launchRQ("launch"))
+	require.NoError(t, err)
+	_, err = l.Finish(t.Context(), finishLaunchRQ(Statuses.Passed))
+	require.NoError(t, err)
+
+	rs, err := l.Finish(t.Context(), finishLaunchRQ(Statuses.Failed))
+	require.ErrorIs(t, err, ErrSessionClosed)
+	require.NotErrorIs(
+		t,
+		err,
+		ErrLaunchNotFinished,
+		"the launch is finished: nothing for Abort to do",
+	)
+	assert.Nil(t, rs)
+	require.Len(t, rp.launchFinished(), 1)
+	assert.Equal(t, "PASSED", rp.launchFinished()[0]["status"])
+
+	require.NoError(t, l.Abort(t.Context(), Statuses.Interrupted, time.Now()))
+	assert.Len(t, rp.launchFinished(), 1, "Abort doesn't finish a finished launch")
+}
+
+func TestLaunch_FinishAfterAbortSendsNothing(t *testing.T) {
+	t.Parallel()
+	rp := newFakeRP(t)
+	var launchFinishes atomic.Int32
+	rp.onLaunchFinish = func(w http.ResponseWriter, r *http.Request, body map[string]any) bool {
+		if launchFinishes.Add(1) == 1 {
+			return failWith(http.StatusServiceUnavailable)(w, r, body)
+		}
+		return false
+	}
+	s := NewSession(rp.client(t), sessionNoTimer)
+	l, err := s.StartLaunch(t.Context(), launchRQ("launch"))
+	require.NoError(t, err)
+	l.StartItem(nil, itemRQ("suite"))
+	require.ErrorIs(t, l.Abort(t.Context(), Statuses.Interrupted, time.Now()), ErrLaunchNotFinished)
+
+	// even with the launch left open by Abort: finishing it is up to Abort
+	_, err = l.Finish(t.Context(), finishLaunchRQ(Statuses.Passed))
+	require.ErrorIs(t, err, ErrSessionClosed)
+	assert.EqualValues(t, 1, launchFinishes.Load(), "Finish sends nothing after Abort")
+
+	require.NoError(t, l.Abort(t.Context(), Statuses.Interrupted, time.Now()))
+	require.Len(t, rp.launchFinished(), 2)
+	assert.Equal(t, "INTERRUPTED", rp.launchFinished()[1]["status"])
+}
+
+func TestLaunch_FinishWaitingForTheQueueIsStoppedByAbort(t *testing.T) {
+	t.Parallel()
+	rp := newFakeRP(t)
+	arrived := make(chan struct{})
+	rp.onStart = func(_ http.ResponseWriter, r *http.Request, body map[string]any) bool {
+		if body["name"] == "hangs" {
+			close(arrived)
+			<-r.Context().Done()
+			return true
+		}
+		return false
+	}
+	release := make(chan struct{})
+	rp.onFinish = func(_ http.ResponseWriter, _ *http.Request, _ map[string]any) bool {
+		<-release // the item finishes of Abort take a while
+		return false
+	}
+	var handled errorRecorder
+	s := NewSession(rp.client(t), WithErrorHandler(handled.handle), sessionNoTimer)
+	l, err := s.StartLaunch(t.Context(), launchRQ("launch"))
+	require.NoError(t, err)
+	it := l.StartItem(nil, itemRQ("hangs"))
+	for i := range 10 {
+		l.StartItem(it, itemRQ(fmt.Sprintf("queued-%d", i))).Finish(finishRQ(Statuses.Passed))
+	}
+	<-arrived
+
+	finished := make(chan error, 1)
+	go func() {
+		_, err := l.Finish(context.Background(), finishLaunchRQ(Statuses.Passed))
+		finished <- err
+	}()
+	time.Sleep(50 * time.Millisecond) // Finish waits for the queue to drain
+	aborted := make(chan error, 1)
+	go func() { aborted <- l.Abort(context.Background(), Statuses.Interrupted, time.Now()) }()
+
+	// Abort drops the queue, which ends the wait of Finish; Finish then waits for Abort to end
+	require.Eventually(t, func() bool { return len(rp.finishedItems()) == 0 && s.aborting() },
+		5*time.Second, time.Millisecond)
+	time.Sleep(50 * time.Millisecond)
+	assert.Empty(t, rp.launchFinished(), "no launch finish while Abort finishes the items")
+	close(release)
+	require.NoError(t, <-aborted)
+	select {
+	case err := <-finished:
+		require.ErrorIs(t, err, ErrSessionClosed, "Abort finishes the launch, not Finish")
+	case <-time.After(5 * time.Second):
+		t.Fatal("Finish still waits after Abort ended")
+	}
+	require.Len(t, rp.launchFinished(), 1)
+	assert.Equal(t, "INTERRUPTED", rp.launchFinished()[0]["status"])
+	assert.Empty(t, handled.all())
+}
+
+func TestLaunch_AbortDuringFinishWaitsForIt(t *testing.T) {
+	t.Parallel()
+	rp := newFakeRP(t)
+	arrived := make(chan struct{})
+	release := make(chan struct{})
+	rp.onLaunchFinish = func(_ http.ResponseWriter, _ *http.Request, _ map[string]any) bool {
+		close(arrived)
+		<-release
+		return false
+	}
+	s := NewSession(rp.client(t), sessionNoTimer)
+	l, err := s.StartLaunch(t.Context(), launchRQ("launch"))
+	require.NoError(t, err)
+	// an item that is never finished: Abort finishes it after the launch finish of Finish
+	open := l.StartItem(nil, itemRQ("open"))
+
+	finished := make(chan error, 1)
+	go func() {
+		_, err := l.Finish(context.Background(), finishLaunchRQ(Statuses.Passed))
+		finished <- err
+	}()
+	<-arrived
+	aborted := make(chan error, 1)
+	go func() { aborted <- l.Abort(context.Background(), Statuses.Interrupted, time.Now()) }()
+	time.Sleep(50 * time.Millisecond)
+	assert.Empty(t, rp.finishedItems(), "Abort waits for the launch finish under way")
+
+	close(release)
+	require.NoError(t, <-finished)
+	require.NoError(t, <-aborted)
+	require.Len(t, rp.launchFinished(), 1, "Abort doesn't finish the launch again")
+	assert.Equal(t, "PASSED", rp.launchFinished()[0]["status"])
+	finishes := rp.finishedItems()
+	require.Len(t, finishes, 1)
+	assert.Equal(t, open.UUID(), finishes[0].UUID)
+}
+
+func TestSession_RequestThatTripsTheBreakerIsReported(t *testing.T) {
+	t.Parallel()
+	rp := newFakeRP(t)
+	rp.onStart = failWith(http.StatusServiceUnavailable)
+	var handled errorRecorder
+	s := NewSession(rp.client(t), WithErrorHandler(handled.handle), sessionNoTimer)
+	l, err := s.StartLaunch(t.Context(), launchRQ("launch"))
+	require.NoError(t, err)
+	var items []*Item
+	for i := range 3 {
+		items = append(items, l.StartItem(nil, itemRQ(fmt.Sprintf("root-%d", i))))
+	}
+	<-s.workerDone
+
+	for _, it := range items {
+		err := it.Wait(t.Context())
+		var httpErr *HTTPError
+		require.ErrorAs(t, err, &httpErr, "every start was sent and answered")
+		var reported bool
+		for _, e := range handled.all() {
+			if !errors.Is(e, ErrBreakerOpen) && strings.Contains(e.Error(), it.UUID()) {
+				reported = true
+			}
+		}
+		assert.True(t, reported, "the error of %s is reported on its own", it.UUID())
+	}
+	err = s.Close(t.Context())
+	require.ErrorIs(t, err, ErrBreakerOpen)
+	assert.NotContains(t, err.Error(), "not sent", "all three were sent")
+}
+
+func TestSession_LogBatchThatTripsTheBreaker(t *testing.T) {
+	t.Parallel()
+	rp := newFakeRP(t)
+	arrived := make(chan struct{})
+	rp.onStart = func(_ http.ResponseWriter, r *http.Request, body map[string]any) bool {
+		if body["name"] == "hangs" {
+			close(arrived)
+			<-r.Context().Done()
+			return true
+		}
+		return false
+	}
+	gate := make(chan struct{})
+	rp.onLog = func(w http.ResponseWriter, r *http.Request, body map[string]any) bool {
+		<-gate
+		return failWith(http.StatusServiceUnavailable)(w, r, body)
+	}
+	var handled errorRecorder
+	s := NewSession(rp.client(t), WithErrorHandler(handled.handle), WithBreakerThreshold(1),
+		WithLogBatching(LogBatcherOptions{MaxEntries: 1, FlushInterval: -1}))
+	l, err := s.StartLaunch(t.Context(), launchRQ("launch"))
+	require.NoError(t, err)
+	suite := l.StartItem(nil, itemRQ("suite"))
+	suite.Log(logRQ("trips"))
+	it := l.StartItem(suite, itemRQ("hangs"))
+	<-arrived
+	close(gate)
+
+	require.ErrorIs(
+		t,
+		it.Wait(t.Context()),
+		ErrBreakerOpen,
+		"the start under way is canceled by the breaker",
+	)
+	<-s.workerDone
+	var logErrs int
+	for _, e := range handled.all() {
+		var httpErr *HTTPError
+		if !errors.Is(e, ErrBreakerOpen) && errors.As(e, &httpErr) {
+			logErrs++
+		}
+	}
+	assert.Equal(t, 1, logErrs, "the batch that tripped the breaker is reported on its own")
+	err = s.Close(t.Context())
+	require.ErrorIs(t, err, ErrBreakerOpen)
+	assert.Contains(t, err.Error(), "1 reporting operations and 0 logs were not sent")
+}
+
+func TestSession_CloseAgainWithEndedContext(t *testing.T) {
+	t.Parallel()
+	rp := newFakeRP(t)
+	s := NewSession(rp.client(t), sessionNoTimer)
+	_, err := s.StartLaunch(t.Context(), launchRQ("launch"))
+	require.NoError(t, err)
+	require.NoError(t, s.Close(t.Context()))
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	for range 200 {
+		require.NoError(t, s.Close(ctx), "the session has stopped already")
+	}
+}
+
+func TestSession_AbortReleasesCallersOfAFullQueue(t *testing.T) {
+	t.Parallel()
+	rp := newFakeRP(t)
+	arrived := make(chan struct{})
+	var once sync.Once
+	rp.onStart = func(_ http.ResponseWriter, r *http.Request, _ map[string]any) bool {
+		once.Do(func() { close(arrived) })
+		<-r.Context().Done()
+		return true
+	}
+	s := NewSession(rp.client(t), sessionNoTimer)
+	l, err := s.AttachLaunch("launch-uuid")
+	require.NoError(t, err)
+	first := l.StartItem(nil, itemRQ("first"))
+	<-arrived
+	var queued atomic.Int32
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := range sessionQueueLimit + 10 {
+			first.Log(logRQ(fmt.Sprintf("log-%d", i)))
+			queued.Add(1)
+		}
+	}()
+	require.Eventually(
+		t,
+		func() bool { return queued.Load() == sessionQueueLimit },
+		10*time.Second,
+		time.Millisecond,
+	)
+
+	// the logs queued after Abort are reported as ErrSessionClosed
+	require.NotErrorIs(
+		t,
+		l.Abort(t.Context(), Statuses.Interrupted, time.Now()),
+		ErrLaunchNotFinished,
+	)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the caller is still blocked after Abort")
+	}
+	requireStopped(t, s)
+}
+
+func TestSession_CloseWhileTheLaunchStarts(t *testing.T) {
+	t.Parallel()
+	rp := newFakeRP(t)
+	arrived := make(chan struct{})
+	release := make(chan struct{})
+	rp.onLaunchStart = func(_ http.ResponseWriter, _ *http.Request, _ map[string]any) bool {
+		close(arrived)
+		<-release
+		return false
+	}
+	s := NewSession(rp.client(t), sessionNoTimer)
+	started := make(chan error, 1)
+	go func() {
+		_, err := s.StartLaunch(context.Background(), launchRQ("launch"))
+		started <- err
+	}()
+	<-arrived
+	require.NoError(t, s.Close(t.Context()))
+	close(release)
+
+	err := <-started
+	require.ErrorIs(t, err, ErrSessionClosed)
+	require.ErrorIs(t, err, ErrLaunchNotFinished, "the server has the launch")
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	assert.Nil(t, s.launch)
+	assert.Nil(t, s.batcher, "no goroutine of the session was started")
+}
+
+func TestSession_AbortFinishesTheParentsOfAStartThatMayBeStored(t *testing.T) {
+	t.Parallel()
+	rp := newFakeRP(t)
+	rp.onStart = func(w http.ResponseWriter, r *http.Request, body map[string]any) bool {
+		if body["name"] == "child" {
+			return failWith(http.StatusBadGateway)(w, r, body)
+		}
+		return false
+	}
+	s := NewSession(rp.client(t), sessionNoTimer)
+	l, err := s.StartLaunch(t.Context(), launchRQ("launch"))
+	require.NoError(t, err)
+	suite := l.StartItem(nil, itemRQ("suite"))
+	suite.Finish(finishRQ(Statuses.Passed))
+	// a new child of the finished suite gets a 5xx: it may be stored, the suite then runs again
+	child := l.StartItem(suite, itemRQ("child"))
+	_ = s.Flush(t.Context())
+
+	require.NoError(t, l.Abort(t.Context(), Statuses.Interrupted, time.Now()))
+	finishes := rp.finishedItems()
+	require.Len(t, finishes, 3)
+	assert.Equal(t, suite.UUID(), finishes[0].UUID)
+	assert.Equal(t, child.UUID(), finishes[1].UUID, "the child first")
+	assert.Equal(t, suite.UUID(), finishes[2].UUID, "then the suite it may have re-opened")
+	assert.Equal(t, "INTERRUPTED", finishes[2].Status)
+}
+
+// TestSession_ChaosEndsCleanly runs concurrent reporting against a server that fails, answers 4xx
+// and hangs at random, and ends it in one of the ways a run ends: Abort, an expiring Close and then
+// Abort, Abort, Close and Finish at the same time, an expiring Finish and then Abort. Nothing may
+// hang or be left running, and the fake's order checks must hold (stress it with -count and -cpu).
+func TestSession_ChaosEndsCleanly(t *testing.T) {
+	t.Parallel()
+	rp := newFakeRP(t)
+	rnd := func(n int) int { return mathrand.IntN(n) }
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	flaky := func(w http.ResponseWriter, r *http.Request, b map[string]any) bool {
+		switch rnd(20) {
+		case 0, 1:
+			return failWith(503)(w, r, b)
+		case 2:
+			return failWith(400)(w, r, b)
+		case 3:
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			case <-time.After(time.Duration(rnd(30)) * time.Millisecond):
+			}
+			return failWith(502)(w, r, b)
+		}
+		return false
+	}
+	rp.onStart, rp.onFinish, rp.onLog = flaky, flaky, flaky
+	var handled errorRecorder
+	s := NewSession(
+		rp.client(t),
+		WithErrorHandler(handled.handle),
+		WithBreakerThreshold(1+rnd(4)),
+		WithLogBatching(
+			LogBatcherOptions{MaxEntries: 2, MaxInFlight: 2, FlushInterval: time.Millisecond},
+		),
+	)
+	l, err := s.StartLaunch(t.Context(), launchRQ("launch"))
+	require.NoError(t, err)
+
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Go(func() {
+			root := l.StartItem(nil, itemRQ(fmt.Sprintf("g%d", g)))
+			for i := range 30 {
+				it := l.StartItem(root, itemRQ(fmt.Sprintf("g%d-%d", g, i)))
+				it.Log(logRQ("a"))
+				l.Log(logRQ("b"))
+				if rnd(5) == 0 {
+					ctx, cancel := context.WithTimeout(
+						context.Background(),
+						time.Duration(rnd(3))*time.Millisecond,
+					)
+					_ = s.Flush(ctx)
+					cancel()
+				}
+				if rnd(7) == 0 {
+					ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
+					_ = it.Wait(ctx)
+					cancel()
+				}
+				it.Finish(finishRQ(Statuses.Passed))
+			}
+			root.Finish(finishRQ(Statuses.Passed))
+		})
+	}
+	time.Sleep(time.Duration(rnd(15)) * time.Millisecond)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ctx, cancel := context.WithTimeout(
+			context.Background(),
+			time.Duration(rnd(20))*time.Millisecond,
+		)
+		defer cancel()
+		variant := rnd(4)
+		t.Logf("variant %d", variant)
+		switch variant {
+		case 0:
+			_ = l.Abort(context.Background(), Statuses.Interrupted, time.Now())
+		case 1:
+			_ = s.Close(ctx)
+			_ = l.Abort(context.Background(), Statuses.Interrupted, time.Now())
+		case 2:
+			var w2 sync.WaitGroup
+			w2.Go(func() { _ = l.Abort(ctx, Statuses.Interrupted, time.Now()) })
+			w2.Go(func() { _ = s.Close(ctx) })
+			w2.Go(func() { _, _ = l.Finish(ctx, finishLaunchRQ(Statuses.Passed)) })
+			w2.Wait()
+		case 3:
+			_, _ = l.Finish(ctx, finishLaunchRQ(Statuses.Passed))
+			_ = l.Abort(context.Background(), Statuses.Interrupted, time.Now())
+		}
+	}()
+	finished := make(chan struct{})
+	go func() { wg.Wait(); <-done; close(finished) }()
+	select {
+	case <-finished:
+	case <-time.After(20 * time.Second):
+		t.Fatal("hang")
+	}
+	requireStopped(t, s)
+	assert.NotPanics(t, func() { _ = s.Close(context.Background()) })
 }

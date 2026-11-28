@@ -150,6 +150,9 @@ type LogBatcher struct {
 	// what happened while a request was under way (see breaker.record).
 	begin   func() uint64
 	observe func(token uint64, logs int, err error)
+	// detached is closed by detach: from then on no caller waits for a slot, see send
+	detached   chan struct{}
+	detachOnce sync.Once
 
 	mu    sync.Mutex
 	logs  []*openapi.SaveLogRQ
@@ -184,6 +187,7 @@ func NewLogBatcher(
 		finished:   make(chan struct{}),
 		stop:       make(chan struct{}),
 		stopped:    make(chan struct{}),
+		detached:   make(chan struct{}),
 	}
 	b.slots = make(chan struct{}, b.opts.MaxInFlight)
 	if b.opts.FlushInterval > 0 {
@@ -345,18 +349,33 @@ func (b *LogBatcher) acquire(ctx context.Context) bool {
 }
 
 // send starts the request of a batch; it blocks while MaxInFlight requests are under way. Once the
-// batcher's context is done the request is started without a slot: it fails at once.
+// batcher's context is done the request is started without a slot: it fails at once. After detach it
+// doesn't block: the batch waits for its slot in the background, like the one of Sync.
 func (b *LogBatcher) send(batch *logBatch) {
 	if batch == nil {
 		return
 	}
-	acquired := b.acquire(b.ctx)
+	select {
+	case b.slots <- struct{}{}:
+		b.requests.Go(func() error { return b.run(batch) })
+		return
+	case <-b.ctx.Done():
+		b.requests.Go(func() error { return b.runWithoutSlot(batch) })
+		return
+	case <-b.detached:
+	}
 	b.requests.Go(func() error {
-		if !acquired {
+		if !b.acquire(b.ctx) {
 			return b.runWithoutSlot(batch)
 		}
 		return b.run(batch)
 	})
+}
+
+// detach releases the callers that wait for a slot and keeps later ones from waiting, see send. The
+// session uses it in Launch.Abort, which must not wait behind log requests that hang.
+func (b *LogBatcher) detach() {
+	b.detachOnce.Do(func() { close(b.detached) })
 }
 
 // run sends a batch with a slot already taken and gives the slot back.

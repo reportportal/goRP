@@ -18,7 +18,7 @@ var (
 	// ErrBreakerOpen: too many requests in a row failed because ReportPortal did not answer (or
 	// answered with a 5xx), so the session stopped reporting, see WithBreakerThreshold.
 	ErrBreakerOpen = errors.New("ReportPortal is not responding, reporting stopped")
-	// ErrSessionClosed: the call came after Session.Close (or Launch.Finish, Launch.Abort).
+	// ErrSessionClosed: the call came after Session.Close (or Launch.Finish, Launch.Abort, Launch.AbortItems).
 	ErrSessionClosed = errors.New("session is closed")
 	// ErrLaunchAttached: Launch.Finish of a launch the session did not start. It is finished by its owner.
 	ErrLaunchAttached = errors.New("launch is attached, it is finished by its owner")
@@ -571,7 +571,7 @@ func (l *Launch) log(it *Item, rq *openapi.SaveLogRQ, files []Multipart) {
 
 // Finish closes the session (see Session.Close) and finishes the launch. The finish is sent even if
 // items or logs failed; their errors are returned with the result. Once the launch is finished, or
-// Launch.Abort was called, Finish sends nothing and returns ErrSessionClosed.
+// Launch.Abort or Launch.AbortItems was called, Finish sends nothing and returns ErrSessionClosed.
 //
 // The launch is not finished when ctx ended before everything was sent, when the breaker is open or
 // when the finish request fails: the error then matches ErrLaunchNotFinished, and the caller decides
@@ -608,8 +608,9 @@ func (l *Launch) Finish(
 	case aborted:
 		return nil, errors.Join(
 			fmt.Errorf(
-				"finish launch %s: the session was aborted, Launch.Abort finishes the launch: %w",
-				l.uuid, ErrSessionClosed,
+				"finish launch %s: the session was aborted, the launch is finished by Abort or the owner: %w",
+				l.uuid,
+				ErrSessionClosed,
 			),
 			closeErr,
 		)
@@ -660,6 +661,29 @@ func (l *Launch) Finish(
 // matches ErrLaunchNotFinished. It may be called after Close or a failed Finish, and more than once;
 // a Finish that runs at the same time waits for it and sends nothing.
 func (l *Launch) Abort(ctx context.Context, status Status, endTime time.Time) error {
+	return l.abort(ctx, status, endTime, true)
+}
+
+// AbortItems is Launch.Abort without the finish of the launch, for an owner that finishes the launch
+// itself, with ReportingClient.FinishLaunch and a time budget of its own: a server that hangs on the
+// items then can't use up the time the launch needs. Everything else is as in Abort: the queue is
+// dropped, the logs get their short time, the open items are finished, and a Finish that runs at the
+// same time or later sends nothing and returns ErrSessionClosed. Its error never matches
+// ErrLaunchNotFinished, as the launch is not its business; when it stops at a request that got no
+// answer (or a 5xx), the items not finished yet stay open and a later AbortItems or Abort tries them
+// again. The session does not learn whether the owner finished the launch, so an Abort after
+// AbortItems sends the launch finish again; call it only when the finish of the owner failed.
+func (l *Launch) AbortItems(ctx context.Context, status Status, endTime time.Time) error {
+	return l.abort(ctx, status, endTime, false)
+}
+
+// abort is Abort; without finishLaunch (AbortItems) it does not finish the launch.
+func (l *Launch) abort(
+	ctx context.Context,
+	status Status,
+	endTime time.Time,
+	finishLaunch bool,
+) error {
 	s := l.s
 	// before endMu: a Finish that waits for the queue to drain is released by the drop
 	errs := []error{s.shutdown(ctx, true)}
@@ -687,7 +711,10 @@ func (l *Launch) Abort(ctx context.Context, status Status, endTime time.Time) er
 		}
 		err = fmt.Errorf("finish item %q (%s): %w", it.name, it.uuid, err)
 		if classifyResult(ctx, err) == breakerFailure || ctx.Err() != nil {
-			return errors.Join(append(errs, ErrLaunchNotFinished, err, s.takeErrors())...)
+			if finishLaunch {
+				errs = append(errs, ErrLaunchNotFinished)
+			}
+			return errors.Join(append(errs, err, s.takeErrors())...)
 		}
 		// answered: trying again can't help
 		s.removeOpen(it)
@@ -695,7 +722,7 @@ func (l *Launch) Abort(ctx context.Context, status Status, endTime time.Time) er
 	}
 
 	s.mu.Lock()
-	finish := !l.attached && !l.finished
+	finish := finishLaunch && !l.attached && !l.finished
 	s.mu.Unlock()
 	if finish {
 		_, err := s.client.FinishLaunch(ctx, l.uuid, &openapi.FinishExecutionRQ{

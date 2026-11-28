@@ -612,6 +612,8 @@ if errors.Is(err, gorp.ErrLaunchNotFinished) {
 - When the start of an item fails, its finish, logs and children are not sent (`gorp.ErrNotStarted`).
 - After 3 requests in a row get no answer or a 5xx, the session stops reporting (`gorp.ErrBreakerOpen`,
   `WithBreakerThreshold`); `Launch.Abort` then finishes the launch once the server answers again.
+  `Launch.AbortItems` is `Abort` without the launch finish, for an owner that finishes the launch
+  itself with a time budget of its own.
 - `AttachLaunch(uuid)` reports into a launch started elsewhere and never finishes it; `Launch.Item(uuid)`
   is a handle of an item started by another process.
 - Names, `uniqueId`, descriptions and attributes are shortened to the server limits below

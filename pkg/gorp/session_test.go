@@ -646,6 +646,162 @@ func TestSession_AbortReopensContainers(t *testing.T) {
 	assert.Equal(t, "INTERRUPTED", finishes[4].Status)
 }
 
+func TestSession_AbortItemsLeavesTheLaunchToItsOwner(t *testing.T) {
+	t.Parallel()
+	rp := newFakeRP(t)
+	var suiteFinishes atomic.Int32
+	c := rp.client(t)
+	s := NewSession(c, sessionNoTimer)
+	l, err := s.StartLaunch(t.Context(), launchRQ("launch"))
+	require.NoError(t, err)
+	suite := l.StartItem(nil, itemRQ("suite"))
+	done := l.StartItem(suite, itemRQ("done"))
+	done.Finish(finishRQ(Statuses.Passed))
+	running := l.StartItem(suite, itemRQ("running"))
+	require.NoError(t, s.Flush(t.Context()))
+	rp.set(func() {
+		rp.onFinish = func(w http.ResponseWriter, r *http.Request, body map[string]any) bool {
+			if r.PathValue("id") == suite.UUID() && suiteFinishes.Add(1) == 1 {
+				return failWith(http.StatusServiceUnavailable)(w, r, body)
+			}
+			return false
+		}
+	})
+
+	// the suite gets a 503: AbortItems stops there, and never finishes the launch
+	err = l.AbortItems(t.Context(), Statuses.Stopped, time.Now())
+	var httpErr *HTTPError
+	require.ErrorAs(t, err, &httpErr)
+	assert.Equal(t, http.StatusServiceUnavailable, httpErr.StatusCode)
+	assert.NotErrorIs(t, err, ErrLaunchNotFinished, "the launch is not the business of AbortItems")
+	requireStopped(t, s)
+	assert.Empty(t, rp.launchFinished())
+	finishes := rp.finishedItems()
+	require.Len(t, finishes, 2, "done (PASSED), then running; the suite failed")
+	assert.Equal(t, running.UUID(), finishes[1].UUID)
+	assert.Equal(t, "STOPPED", finishes[1].Status)
+
+	// the suite stayed open: the next call finishes it, still not the launch
+	require.NoError(t, l.AbortItems(t.Context(), Statuses.Stopped, time.Now()))
+	finishes = rp.finishedItems()
+	require.Len(t, finishes, 3)
+	assert.Equal(t, suite.UUID(), finishes[2].UUID)
+	assert.Empty(t, rp.launchFinished())
+
+	// the owner finishes the launch itself
+	_, err = c.FinishLaunch(t.Context(), l.UUID(), finishLaunchRQ(Statuses.Stopped))
+	require.NoError(t, err)
+	require.Len(t, rp.launchFinished(), 1)
+}
+
+func TestLaunch_FinishAfterAbortItemsSendsNothing(t *testing.T) {
+	t.Parallel()
+	rp := newFakeRP(t)
+	s := NewSession(rp.client(t), sessionNoTimer)
+	l, err := s.StartLaunch(t.Context(), launchRQ("launch"))
+	require.NoError(t, err)
+	open := l.StartItem(nil, itemRQ("open"))
+	require.NoError(t, s.Flush(t.Context()))
+	require.NoError(t, l.AbortItems(t.Context(), Statuses.Stopped, time.Now()))
+
+	// AbortItems leaves the launch to its owner, and that is not Finish
+	_, err = l.Finish(t.Context(), finishLaunchRQ(Statuses.Passed))
+	require.ErrorIs(t, err, ErrSessionClosed)
+	require.NotErrorIs(t, err, ErrLaunchNotFinished)
+	assert.Empty(t, rp.launchFinished(), "Finish sends nothing after AbortItems")
+
+	// Abort is the way out when the finish of the owner failed: it finishes the launch
+	require.NoError(t, l.Abort(t.Context(), Statuses.Stopped, time.Now()))
+	require.Len(t, rp.launchFinished(), 1)
+	assert.Equal(t, "STOPPED", rp.launchFinished()[0]["status"])
+	finishes := rp.finishedItems()
+	require.Len(t, finishes, 1, "the item was finished once, by AbortItems")
+	assert.Equal(t, open.UUID(), finishes[0].UUID)
+}
+
+func TestLaunch_AbortItemsStopsAFinishWaitingForTheQueue(t *testing.T) {
+	t.Parallel()
+	rp := newFakeRP(t)
+	arrived := make(chan struct{})
+	rp.onStart = func(_ http.ResponseWriter, r *http.Request, body map[string]any) bool {
+		if body["name"] == "hangs" {
+			close(arrived)
+			<-r.Context().Done()
+			return true
+		}
+		return false
+	}
+	c := rp.client(t)
+	s := NewSession(c, sessionNoTimer)
+	l, err := s.StartLaunch(t.Context(), launchRQ("launch"))
+	require.NoError(t, err)
+	it := l.StartItem(nil, itemRQ("hangs"))
+	l.StartItem(it, itemRQ("queued")).Finish(finishRQ(Statuses.Passed))
+	<-arrived
+
+	finished := make(chan error, 1)
+	go func() {
+		_, err := l.Finish(context.Background(), finishLaunchRQ(Statuses.Passed))
+		finished <- err
+	}()
+	time.Sleep(50 * time.Millisecond) // Finish waits for the queue to drain
+	require.NoError(t, l.AbortItems(t.Context(), Statuses.Stopped, time.Now()))
+	select {
+	case err := <-finished:
+		require.ErrorIs(t, err, ErrSessionClosed, "the owner finishes the launch, not Finish")
+		require.NotErrorIs(t, err, ErrLaunchNotFinished)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Finish still waits after AbortItems ended")
+	}
+	requireStopped(t, s)
+	assert.Empty(t, rp.launchFinished())
+	finishes := rp.finishedItems()
+	require.Len(t, finishes, 1, "the start under way may be stored: the item is finished")
+	assert.Equal(t, it.UUID(), finishes[0].UUID)
+	assert.Equal(t, "STOPPED", finishes[0].Status)
+
+	_, err = c.FinishLaunch(t.Context(), l.UUID(), finishLaunchRQ(Statuses.Stopped))
+	require.NoError(t, err)
+	require.Len(t, rp.launchFinished(), 1)
+}
+
+func TestLaunch_AbortItemsDuringFinishWaitsForIt(t *testing.T) {
+	t.Parallel()
+	rp := newFakeRP(t)
+	arrived := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	rp.onLaunchFinish = func(_ http.ResponseWriter, _ *http.Request, _ map[string]any) bool {
+		once.Do(func() { close(arrived) })
+		<-release
+		return false
+	}
+	s := NewSession(rp.client(t), sessionNoTimer)
+	l, err := s.StartLaunch(t.Context(), launchRQ("launch"))
+	require.NoError(t, err)
+	open := l.StartItem(nil, itemRQ("open"))
+
+	finished := make(chan error, 1)
+	go func() {
+		_, err := l.Finish(context.Background(), finishLaunchRQ(Statuses.Passed))
+		finished <- err
+	}()
+	<-arrived
+	aborted := make(chan error, 1)
+	go func() { aborted <- l.AbortItems(context.Background(), Statuses.Stopped, time.Now()) }()
+	time.Sleep(50 * time.Millisecond)
+	assert.Empty(t, rp.finishedItems(), "AbortItems waits for the launch finish under way")
+
+	close(release)
+	require.NoError(t, <-finished)
+	require.NoError(t, <-aborted)
+	require.Len(t, rp.launchFinished(), 1)
+	assert.Equal(t, "PASSED", rp.launchFinished()[0]["status"])
+	finishes := rp.finishedItems()
+	require.Len(t, finishes, 1)
+	assert.Equal(t, open.UUID(), finishes[0].UUID)
+}
+
 func TestSession_AttachedLaunchIsNeverFinished(t *testing.T) {
 	t.Parallel()
 	rp := newFakeRP(t)

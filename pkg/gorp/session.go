@@ -121,9 +121,9 @@ type Session struct {
 	workerDone chan struct{}
 	// abortLogWait bounds the wait of Abort for the logs, see defaultAbortLogWait
 	abortLogWait time.Duration
-	// endMu makes Launch.Finish and Launch.Abort run one after the other: they share the open set and
-	// the state of the launch
-	endMu sync.Mutex
+	// end makes Launch.Finish and Launch.Abort run one after the other: they share the open set and
+	// the state of the launch. It is a channel, so that the ctx of the caller bounds the wait for it.
+	end chan struct{}
 
 	mu        sync.Mutex
 	launch    *Launch
@@ -141,8 +141,10 @@ type Session struct {
 	// droppedOps and droppedLogs were not sent because the session was canceled or the breaker opened
 	droppedOps  int
 	droppedLogs int
-	errs        []error
-	moreErrs    int
+	// logsDroppedEver counts the dropped logs and is never reset, see Flush
+	logsDroppedEver int
+	errs            []error
+	moreErrs        int
 
 	// open is the open set of Launch.Abort with the order the items got into it; the worker owns it
 	// while it runs
@@ -163,6 +165,7 @@ func NewSession(c *ReportingClient, opts ...SessionOption) *Session {
 		opts:         o,
 		breaker:      breaker{threshold: o.breakerThreshold},
 		workerDone:   make(chan struct{}),
+		end:          make(chan struct{}, 1),
 		abortLogWait: defaultAbortLogWait,
 		wake:         make(chan struct{}, 1),
 		space:        make(chan struct{}),
@@ -303,7 +306,9 @@ func (s *Session) started() bool {
 
 // Flush waits until everything queued before the call is answered and all log requests have ended, or
 // ctx is done. It returns the errors not yet returned by Flush, Close, Launch.Finish or Launch.Abort.
-// The session keeps running, also when ctx ended first. With the breaker open it returns at once.
+// The session keeps running, also when ctx ended first. With the breaker open it returns at once. When
+// the session stops before everything queued before the call was sent (an Abort, the breaker, the ctx
+// of Close), the error matches ErrSessionClosed (ErrBreakerOpen with the breaker open).
 func (s *Session) Flush(ctx context.Context) error {
 	if !s.started() {
 		return s.takeErrors()
@@ -318,18 +323,33 @@ func (s *Session) Flush(ctx context.Context) error {
 		return s.flushResult(ErrSessionClosed)
 	}
 
+	s.mu.Lock()
+	droppedBefore := s.logsDroppedEver
+	s.mu.Unlock()
 	barrier := &sessionOp{kind: opBarrier, done: make(chan struct{})}
 	if err := s.enqueue(ctx, barrier); err != nil {
 		return s.flushResult(err)
 	}
 	select {
 	case <-barrier.done:
-	case <-s.workerDone:
 	case <-ctx.Done():
 		return s.flushResult(fmt.Errorf("flush: %w", ctx.Err()))
 	}
+	if barrier.dropped {
+		// the worker stopped before it got there: what was queued before was not sent either
+		return s.flushResult(
+			fmt.Errorf("flush: not everything queued before was sent: %w", s.dropReason()),
+		)
+	}
 	if err := s.batcher.Sync(ctx); err != nil {
 		return s.flushResult(fmt.Errorf("flush: %w", err))
+	}
+	s.mu.Lock()
+	logsDropped := s.logsDroppedEver > droppedBefore
+	s.mu.Unlock()
+	if logsDropped {
+		// canceled by an Abort, the breaker or the ctx of Close while Flush waited for them
+		return s.flushResult(fmt.Errorf("flush: logs were dropped: %w", s.dropReason()))
 	}
 	return s.flushResult(nil)
 }
@@ -589,9 +609,23 @@ func (l *Launch) Finish(
 		return nil, errors.Join(ErrLaunchAttached, closeErr)
 	}
 
-	// not under endMu while the queue drains: Abort must be able to stop that
-	s.endMu.Lock()
-	defer s.endMu.Unlock()
+	// not under end while the queue drains: Abort must be able to stop that
+	if err := s.lockEnd(ctx); err != nil {
+		if s.aborting() {
+			// the Abort under way finishes the launch
+			return nil, errors.Join(
+				fmt.Errorf(
+					"finish launch %s: the session was aborted, the launch is finished by Abort or the owner: %w",
+					l.uuid,
+					ErrSessionClosed,
+				),
+				closeErr,
+				err,
+			)
+		}
+		return nil, errors.Join(ErrLaunchNotFinished, closeErr, err)
+	}
+	defer s.unlockEnd()
 	s.mu.Lock()
 	broken, aborted, finished := s.broken, s.aborted, l.finished
 	s.mu.Unlock()
@@ -657,9 +691,14 @@ func (l *Launch) Finish(
 //
 // Dropped operations are not reported as errors: the items they concern are finished with status.
 // Logs that were not sent are counted in one error that matches ErrSessionClosed (ErrBreakerOpen with
-// the breaker open). Abort stops at the first request that gets no answer (or a 5xx): the error then
-// matches ErrLaunchNotFinished. It may be called after Close or a failed Finish, and more than once;
-// a Finish that runs at the same time waits for it and sends nothing.
+// the breaker open). An item finish that gets no answer (or a 5xx) leaves the item open and Abort goes
+// on with the next one. It gives up when as many item finishes in a row failed that way as
+// WithBreakerThreshold allows (3 if the breaker is disabled; the same after the breaker opened), or
+// when ctx ends, also while it waits for a Finish under way. Then the launch is not finished and the
+// error matches ErrLaunchNotFinished; so does a failed launch finish.
+// Otherwise the launch finish is sent, even if some items could not be finished, so that the launch is
+// not left In Progress. Abort may be called after Close or a failed Finish, and more than once: the
+// items still open are tried again. A Finish that runs at the same time waits for it and sends nothing.
 func (l *Launch) Abort(ctx context.Context, status Status, endTime time.Time) error {
 	return l.abort(ctx, status, endTime, true)
 }
@@ -667,12 +706,13 @@ func (l *Launch) Abort(ctx context.Context, status Status, endTime time.Time) er
 // AbortItems is Launch.Abort without the finish of the launch, for an owner that finishes the launch
 // itself, with ReportingClient.FinishLaunch and a time budget of its own: a server that hangs on the
 // items then can't use up the time the launch needs. Everything else is as in Abort: the queue is
-// dropped, the logs get their short time, the open items are finished, and a Finish that runs at the
-// same time or later sends nothing and returns ErrSessionClosed. Its error never matches
-// ErrLaunchNotFinished, as the launch is not its business; when it stops at a request that got no
-// answer (or a 5xx), the items not finished yet stay open and a later AbortItems or Abort tries them
-// again. The session does not learn whether the owner finished the launch, so an Abort after
-// AbortItems sends the launch finish again; call it only when the finish of the owner failed.
+// dropped, the logs get their short time, the open items are finished, it gives up after the same
+// number of failures in a row or when ctx ends, and a Finish that runs at the same time or later sends
+// nothing and returns ErrSessionClosed. Its error never matches ErrLaunchNotFinished, as the launch is
+// not its business; items whose finish got no answer (or a 5xx) stay open and a later AbortItems or
+// Abort tries them again. The session does not learn whether the owner finished the launch, so an
+// Abort after AbortItems sends the launch finish again; call it only when the finish of the owner
+// failed.
 func (l *Launch) AbortItems(ctx context.Context, status Status, endTime time.Time) error {
 	return l.abort(ctx, status, endTime, false)
 }
@@ -685,10 +725,15 @@ func (l *Launch) abort(
 	finishLaunch bool,
 ) error {
 	s := l.s
-	// before endMu: a Finish that waits for the queue to drain is released by the drop
+	// before end: a Finish that waits for the queue to drain is released by the drop
 	errs := []error{s.shutdown(ctx, true)}
-	s.endMu.Lock()
-	defer s.endMu.Unlock()
+	if err := s.lockEnd(ctx); err != nil {
+		if finishLaunch {
+			errs = append(errs, ErrLaunchNotFinished)
+		}
+		return errors.Join(append(errs, err, s.takeErrors())...)
+	}
+	defer s.unlockEnd()
 
 	reason := s.dropReason()
 	s.mu.Lock()
@@ -699,6 +744,12 @@ func (l *Launch) abort(
 		errs = append(errs, fmt.Errorf("%d logs were not sent: %w", logs, reason))
 	}
 
+	// a dead server must not cost a timeout per open item
+	budget := s.breaker.threshold
+	if budget < 1 {
+		budget = defaultBreakerThreshold
+	}
+	failures := 0
 	for _, it := range s.openItems() {
 		_, err := s.client.FinishTest(ctx, it.uuid, &openapi.FinishTestItemRQ{
 			EndTime:    endTime,
@@ -706,19 +757,28 @@ func (l *Launch) abort(
 			LaunchUuid: l.uuid,
 		})
 		if err == nil {
+			failures = 0
 			s.removeOpen(it)
 			continue
 		}
-		err = fmt.Errorf("finish item %q (%s): %w", it.name, it.uuid, err)
-		if classifyResult(ctx, err) == breakerFailure || ctx.Err() != nil {
-			if finishLaunch {
-				errs = append(errs, ErrLaunchNotFinished)
-			}
-			return errors.Join(append(errs, err, s.takeErrors())...)
+		errs = append(errs, fmt.Errorf("finish item %q (%s): %w", it.name, it.uuid, err))
+		if ctx.Err() != nil {
+			return l.gaveUp(errs, finishLaunch, ctx.Err())
 		}
-		// answered: trying again can't help
-		s.removeOpen(it)
-		errs = append(errs, err)
+		if classifyResult(ctx, err) != breakerFailure {
+			// answered: trying again can't help
+			failures = 0
+			s.removeOpen(it)
+			continue
+		}
+		// no answer: the item stays open for the next call
+		if failures++; failures >= budget {
+			return l.gaveUp(
+				errs,
+				finishLaunch,
+				fmt.Errorf("%d item finishes in a row failed", failures),
+			)
+		}
 	}
 
 	s.mu.Lock()
@@ -741,6 +801,36 @@ func (l *Launch) abort(
 		}
 	}
 	return errors.Join(append(errs, s.takeErrors())...)
+}
+
+// gaveUp is the result of an abort that stopped before the launch finish.
+func (l *Launch) gaveUp(errs []error, finishLaunch bool, why error) error {
+	if finishLaunch {
+		why = fmt.Errorf("abort of launch %s gave up: %w: %w", l.uuid, ErrLaunchNotFinished, why)
+	} else {
+		why = fmt.Errorf("abort of the items of launch %s gave up: %w", l.uuid, why)
+	}
+	return errors.Join(append(errs, why, l.s.takeErrors())...)
+}
+
+// lockEnd takes end, see Session.end, unless ctx ends first.
+func (s *Session) lockEnd(ctx context.Context) error {
+	// free: an ended ctx changes nothing
+	select {
+	case s.end <- struct{}{}:
+		return nil
+	default:
+	}
+	select {
+	case s.end <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("waiting for the Launch.Finish or Launch.Abort under way: %w", ctx.Err())
+	}
+}
+
+func (s *Session) unlockEnd() {
+	<-s.end
 }
 
 // UUID is the UUID of the item, chosen by the client when the item was started.

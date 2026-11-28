@@ -319,7 +319,8 @@ func TestSession_BreakerOpensAfterTransientFailures(t *testing.T) {
 	}
 	assert.Equal(t, 1, breakerErrs, "the trip is reported once")
 
-	// Abort against a server that is still down: one request, then it gives up
+	// Abort against a server that is still down: as many requests as the breaker threshold, then it
+	// gives up
 	var abortRequests atomic.Int32
 	rp.set(func() {
 		rp.onFinish = func(w http.ResponseWriter, r *http.Request, body map[string]any) bool {
@@ -329,7 +330,7 @@ func TestSession_BreakerOpensAfterTransientFailures(t *testing.T) {
 	})
 	err = l.Abort(t.Context(), Statuses.Stopped, time.Now())
 	require.ErrorIs(t, err, ErrLaunchNotFinished)
-	assert.EqualValues(t, 1, abortRequests.Load())
+	assert.EqualValues(t, 3, abortRequests.Load())
 	assert.Empty(t, rp.launchFinished())
 
 	// the server is back: the items that may have been stored are finished, innermost first, then the launch

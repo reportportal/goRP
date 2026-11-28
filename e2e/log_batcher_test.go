@@ -3,9 +3,11 @@
 package e2e
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -139,4 +141,77 @@ func fiftyFiles() []gorp.Multipart {
 	}
 
 	return files
+}
+
+// Two logs whose attachments have the same name: each log must get its own file. The batcher sends them
+// in two requests, see LogBatcher.Add.
+func TestLogBatcher_SameNamedAttachmentsKeepTheirContent(t *testing.T) {
+	e := newEnv(t)
+	name := uniqueName(t)
+	client := e.reportingClient(t)
+	start := time.Now()
+
+	launch, err := client.StartLaunch(
+		t.Context(),
+		&openapi.StartLaunchRQ{Name: name, StartTime: start},
+	)
+	require.NoError(t, err)
+	launchUUID := launch.GetId()
+	running := e.findLaunch(t, name, nil)
+	item, err := client.StartTest(t.Context(), &openapi.StartTestItemRQ{
+		Name:       "screenshots",
+		StartTime:  start,
+		LaunchUuid: launchUUID,
+		Type:       string(gorp.TestItemTypes.Step),
+	})
+	require.NoError(t, err)
+
+	contents := []string{"BEFORE", "AFTER"}
+	var batches atomic.Int32
+	batcher := gorp.NewLogBatcher(t.Context(), client, gorp.LogBatcherOptions{
+		OnBatch: func(int, error) { batches.Add(1) },
+	})
+	for i, content := range contents {
+		require.NoError(t, batcher.Add(&openapi.SaveLogRQ{
+			LaunchUuid: launchUUID,
+			ItemUuid:   item.Id,
+			Level:      openapi.PtrString(gorp.LogLevelInfo),
+			Message:    openapi.PtrString("shot " + content),
+			Time:       start.Add(time.Duration(i) * time.Millisecond),
+			File:       &openapi.File{Name: openapi.PtrString("screenshot.txt")},
+		}, &gorp.ReaderMultipart{
+			FileName:    "screenshot.txt",
+			ContentType: "text/plain",
+			Reader:      strings.NewReader(content),
+		}))
+	}
+	require.NoError(t, batcher.Close())
+	assert.EqualValues(t, 2, batches.Load(), "one request per file name")
+
+	logs := e.logs(t, running.Id, len(contents))
+	for _, l := range logs {
+		require.True(t, l.hasAttachment(), "log %q", l.Message)
+		var binary struct {
+			ID string `json:"id"`
+		}
+		require.NoError(t, json.Unmarshal(l.BinaryContent, &binary))
+		assert.Equal(
+			t,
+			strings.TrimPrefix(l.Message, "shot "),
+			e.data(t, binary.ID),
+			"log %q",
+			l.Message,
+		)
+	}
+
+	_, err = client.FinishTest(t.Context(), item.GetId(), &openapi.FinishTestItemRQ{
+		EndTime: time.Now(), Status: gorp.Statuses.Passed.Ptr(), LaunchUuid: launchUUID,
+	})
+	require.NoError(t, err)
+	_, err = client.FinishLaunch(
+		t.Context(),
+		launchUUID,
+		&openapi.FinishExecutionRQ{EndTime: time.Now()},
+	)
+	require.NoError(t, err)
 }

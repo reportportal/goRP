@@ -47,6 +47,7 @@ A Go CLI tool (`gorp`) and library (`pkg/gorp`) for [ReportPortal](https://repor
 | `attributes.go` | `SystemAttributes` (agent/os/go), `SkippedIssueAttribute`, `NotIssue` |
 | `multipart.go` | `Multipart` interface + `FileMultipart`/`ReaderMultipart` |
 | `log_batcher.go` | `LogBatcher` (flush by count, size, attachments and timer), `LogBatchEntry`, `LogBatchError` |
+| `limits.go` | Server limits (`MaxItemNameLength`, …), `Truncate`, `TruncateAttributes`, `BoundedID` — all in UTF-16 code units |
 | `model_api.go`, `model_enums.go` | Hand-written request/response types, `Statuses`, `TestItemTypes`, `LaunchModes`, log levels |
 | `model_parse.go` | `ParseLaunchMode`, `ParseItemType`, `ParseStatus` |
 

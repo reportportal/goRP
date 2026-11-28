@@ -1,6 +1,7 @@
 package rpagent
 
 import (
+	"encoding/json"
 	"net/http"
 	"strings"
 	"sync"
@@ -9,6 +10,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/onsi/ginkgo/v2/types"
+
+	"github.com/reportportal/goRP/v5/pkg/openapi"
 )
 
 func TestStripANSI(t *testing.T) {
@@ -162,27 +165,30 @@ func outputHarness(t *testing.T) func() []sentLog {
 	t.Helper()
 	var mu sync.Mutex
 	var logs []sentLog
-	var seq int
+	ids := aliases{prefix: "step-"}
 	tl := newTestListener(t, func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
 		switch {
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/log"):
 			for _, rq := range decodeLogRQs(t, r) {
-				logs = append(logs, sentLog{*rq.ItemUuid, *rq.Level, *rq.Message, rq.Time})
+				logs = append(logs, sentLog{ids.of(*rq.ItemUuid), *rq.Level, *rq.Message, rq.Time})
 			}
 			writeJSON(w, `{}`)
 		case r.Method == http.MethodPost:
-			seq++
-			writeJSON(w, `{"id":"step-`+string(rune('0'+seq))+`"}`)
+			var rq openapi.StartTestItemRQ
+			_ = json.NewDecoder(r.Body).Decode(&rq)
+			ids.add(rq.Uuid)
+			writeJSON(w, `{"id":"`+rq.Uuid+`"}`)
 		default:
 			writeJSON(w, `{}`)
 		}
 	})
-	oldClient, oldListener := globalClient, globalListener
-	globalClient, globalListener = tl.client, tl
-	t.Cleanup(func() { globalClient, globalListener = oldClient, oldListener })
+	oldListener := globalListener
+	globalListener = tl
+	t.Cleanup(func() { globalListener = oldListener })
 	return func() []sentLog {
+		flush(t, tl)
 		mu.Lock()
 		defer mu.Unlock()
 		return append([]sentLog(nil), logs...)
@@ -203,6 +209,7 @@ func finishWithOutput(t *testing.T, spec types.SpecReport) {
 	)
 	t.Cleanup(func() { activeHierarchies.Delete(spec.FullText()) })
 	finishSpecHierarchy(spec)
+	flush(t, globalListener)
 }
 
 func TestCapturedOutputIsRoutedCleanedAndTimed(t *testing.T) {

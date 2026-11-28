@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -104,7 +103,7 @@ func run() int {
 	// ReportPortal cannot be reached, the tests still run and the exit code stays
 	// Ginkgo's (unless RP_STRICT=true asks for the run to fail instead).
 	var (
-		launchID  string
+		launch    *rpLaunch
 		reporting bool
 	)
 	if wantReport {
@@ -120,7 +119,7 @@ func run() int {
 		)
 		fmt.Printf("\n")
 		ctx, cancel := context.WithTimeout(context.Background(), launchStartTimeout)
-		id, _, err := createRPLaunchAndSaveState(ctx, sessionID, os.Args[1:])
+		rl, err := createRPLaunchAndSaveState(ctx, sessionID, os.Args[1:])
 		cancel()
 		if err != nil {
 			if strict {
@@ -136,7 +135,7 @@ func run() int {
 				"Set RP_STRICT=true to fail instead.\n\n")
 		} else {
 			reporting = true
-			launchID = id
+			launch = rl
 
 			// Only set RP_SESSION_ID after the launch (and state file) exist.
 			// This prevents workers from trying to load a missing state file when
@@ -163,8 +162,8 @@ func run() int {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "ERROR: ginkgo not found in PATH. Install with:\n")
 		fmt.Fprintf(os.Stderr, "  go install github.com/onsi/ginkgo/v2/ginkgo@latest\n")
-		if reporting && launchID != "" {
-			abortLaunch(context.Background(), sessionID, launchID)
+		if reporting {
+			launch.abort(context.Background())
 		}
 		return 1
 	}
@@ -196,8 +195,8 @@ func run() int {
 
 	select {
 	case sig := <-sigs: // interrupted before ginkgo started
-		if reporting && launchID != "" {
-			abortLaunch(context.Background(), sessionID, launchID)
+		if reporting {
+			launch.abort(context.Background())
 		}
 		fmt.Fprintf(os.Stderr, "\n  Interrupted (%v) before the tests started.\n", sig)
 		return signalCode(sig)
@@ -249,7 +248,7 @@ func run() int {
 		fmt.Printf(
 			"================================================================================\n",
 		)
-		exitCode = finalizeRun(sigs, sessionID, launchID, exitCode, strict)
+		exitCode = finalizeRun(sigs, sessionID, launch, exitCode, strict)
 	}
 
 	if reporting {
@@ -282,7 +281,8 @@ func run() int {
 // stopped instead, so it does not stay In Progress.
 func finalizeRun(
 	sigs <-chan os.Signal,
-	sessionID, launchID string,
+	sessionID string,
+	launch *rpLaunch,
 	exitCode int,
 	strict bool,
 ) int {
@@ -304,7 +304,7 @@ func finalizeRun(
 
 	fmt.Printf("\n  Step 2: Collecting and analyzing test results...\n\n")
 
-	err := aggregateAndFinalizeLaunch(finalizeCtx, exitCode != 0, sessionID)
+	err := aggregateAndFinalizeLaunch(finalizeCtx, launch, exitCode != 0, sessionID)
 	if err != nil {
 		// Whatever went wrong, the launch must not be left In Progress: stop it, as the last
 		// resort. (If the server is gone, this fails too; it is bounded and best-effort.)
@@ -315,7 +315,7 @@ func finalizeRun(
 		case finalizeCtx.Err() == nil:
 			fmt.Fprintf(os.Stderr, "WARNING: %v. Stopping the launch instead.\n", err)
 		}
-		abortLaunch(hardCtx, sessionID, launchID)
+		launch.abort(hardCtx)
 	}
 	if sig := stopWatching(); sig != nil {
 		return signalCode(sig)
@@ -372,17 +372,10 @@ const (
 	// already has its own timeout, but a ReportPortal that hangs mid-run would otherwise
 	// keep a run with hundreds of containers waiting for hours.
 	defaultFinalizeTimeout = 3 * time.Minute
-
-	// maxConsecutiveFinishFailures is how many finish requests in a row may fail before the
-	// wrapper stops finishing items one by one and closes the launch as STOPPED instead.
-	maxConsecutiveFinishFailures = 3
 )
 
-// stopLaunchTimeout bounds the last-resort stopLaunch. A variable so tests can shorten it.
+// stopLaunchTimeout bounds the last-resort rpLaunch.abort. A variable so tests can shorten it.
 var stopLaunchTimeout = 30 * time.Second
-
-// errReportPortalNotResponding is returned once finish requests keep failing.
-var errReportPortalNotResponding = errors.New("ReportPortal is not responding")
 
 // finalizeTimeout returns the finalization deadline: RP_FINALIZE_TIMEOUT as a Go duration
 // ("90s", "5m"), or the default when it is unset or not a positive duration.
@@ -403,31 +396,6 @@ func finalizeTimeout() time.Duration {
 		return defaultFinalizeTimeout
 	}
 	return d
-}
-
-// failureStreak counts finish requests that failed one after another because the server
-// seems to be gone.
-type failureStreak struct{ n int }
-
-// note records the outcome of one request. It returns errReportPortalNotResponding once
-// maxConsecutiveFinishFailures requests in a row have failed.
-//
-// Only a connection error, a timeout or an HTTP 5xx counts as a failure. An HTTP 4xx answer
-// (an item ReportPortal rejects, a missing item, rate limiting) shows the server is up, so
-// like a success it ends the streak instead of adding to it: three rejected items must not
-// be reported as "ReportPortal is not responding".
-func (f *failureStreak) note(err error) error {
-	var httpErr *gorp.HTTPError
-	if err == nil ||
-		(errors.As(err, &httpErr) && httpErr.StatusCode < http.StatusInternalServerError) {
-		f.n = 0
-		return nil
-	}
-	f.n++
-	if f.n >= maxConsecutiveFinishFailures {
-		return errReportPortalNotResponding
-	}
-	return nil
 }
 
 // watchSignals reacts to signals while the launch is being finalized. The first one cancels
@@ -486,64 +454,47 @@ func main() {
 	os.Exit(run())
 }
 
-// abortLaunch finishes a launch as STOPPED (its suites first, see stopLaunch) when the
-// wrapper cannot finalize it normally after StartLaunch has been called. This prevents the
-// launch from staying IN_PROGRESS indefinitely in ReportPortal.
-func abortLaunch(ctx context.Context, sessionID, launchID string) {
-	coordinator, err := rpagent.NewLaunchCoordinator(sessionID)
-	if err != nil {
-		return
-	}
-	state, err := coordinator.LoadAgentState()
-	if err != nil {
-		return
-	}
-	config, err := rpagent.LoadRPConfig()
-	if err != nil {
-		return
-	}
-	client := rpagent.NewReportingClient(state.Endpoint, state.Project, config.APIKey, config.Debug)
-	var suiteIDs []string
-	if sc, err := rpagent.LoadSuiteCache(sessionID); err == nil {
-		for _, id := range sc.Suites {
-			suiteIDs = append(suiteIDs, id)
-		}
-	}
-	stopLaunch(ctx, client, launchID, suiteIDs)
+// rpLaunch is the launch the wrapper owns and its suites, reported through a gorp session. The
+// workers attach to the launch with sessions of their own; only the wrapper finishes it.
+type rpLaunch struct {
+	client *gorp.ReportingClient
+	launch *gorp.Launch
+	// suites are the suite items by their symlink-resolved directory, see rpagent.SuiteCache
+	suites map[string]*gorp.Item
 }
 
-// stopLaunch marks a launch STOPPED through FinishLaunch. goRP's StopLaunch uses an
-// endpoint that does not exist on current ReportPortal servers. The suites are finished
-// first: ReportPortal turns a STOPPED launch into FAILED while any suite is still open.
+// newReportingSession is the session of the wrapper: reporting errors are printed as warnings
+// when they happen and never change the exit code (unless RP_STRICT asks for it).
+func newReportingSession(client *gorp.ReportingClient) *gorp.Session {
+	return gorp.NewSession(client, gorp.WithErrorHandler(func(err error) {
+		fmt.Printf("  WARNING: %v\n", err)
+	}))
+}
+
+// abort finishes the launch as STOPPED, its suites first, when the wrapper cannot finalize it
+// normally, so it does not stay In Progress. ReportPortal turns a STOPPED launch into FAILED while
+// any suite is still open. Containers belong to the workers' sessions and are left to the server.
 //
-// It is the last resort, so it is bounded (stopLaunchTimeout) and ctx can cut it short.
-// The suites get two thirds of the time, so a hanging server cannot also eat the time
-// the launch itself needs.
-func stopLaunch(
-	ctx context.Context,
-	client *gorp.ReportingClient,
-	launchID string,
-	suiteIDs []string,
-) {
-	status := string(gorp.Statuses.Stopped)
-	suitesCtx, cancelSuites := context.WithTimeout(ctx, stopLaunchTimeout*2/3)
-	defer cancelSuites()
-	for _, id := range suiteIDs {
-		if suitesCtx.Err() != nil {
-			break
-		}
-		_, _ = client.FinishTest(suitesCtx, id, &openapi.FinishTestItemRQ{
-			EndTime:    time.Now(),
-			Status:     &status,
-			LaunchUuid: launchID,
-		})
+// It is the last resort, so it is bounded (stopLaunchTimeout) and ctx can cut it short. The suites
+// get two thirds of the time, and the launch is tried even when they failed: a hanging server
+// cannot also eat the time the launch itself needs.
+func (r *rpLaunch) abort(ctx context.Context) {
+	stopped := gorp.Statuses.Stopped
+	itemsCtx, cancelItems := context.WithTimeout(ctx, stopLaunchTimeout*2/3)
+	err := r.launch.AbortItems(itemsCtx, stopped, time.Now())
+	cancelItems()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "  WARNING: while stopping the suites: %v\n", err)
 	}
 	launchCtx, cancelLaunch := context.WithTimeout(ctx, stopLaunchTimeout/3)
 	defer cancelLaunch()
-	_, _ = client.FinishLaunch(launchCtx, launchID, &openapi.FinishExecutionRQ{
+	_, err = r.client.FinishLaunch(launchCtx, r.launch.UUID(), &openapi.FinishExecutionRQ{
 		EndTime: time.Now(),
-		Status:  &status,
+		Status:  stopped.Ptr(),
 	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "  WARNING: could not stop launch %s: %v\n", r.launch.UUID(), err)
+	}
 }
 
 func cleanup(sessionID string) {
@@ -762,10 +713,10 @@ func createRPLaunchAndSaveState(
 	ctx context.Context,
 	sessionID string,
 	args []string,
-) (launchID string, suiteCache *rpagent.SuiteCache, retErr error) {
+) (_ *rpLaunch, retErr error) {
 	config, err := rpagent.LoadRPConfig()
 	if err != nil {
-		return "", nil, fmt.Errorf("could not load config (reportportal.properties): %w", err)
+		return nil, fmt.Errorf("could not load config (reportportal.properties): %w", err)
 	}
 
 	client := rpagent.NewReportingClient(
@@ -820,7 +771,7 @@ func createRPLaunchAndSaveState(
 		}
 	}
 	if len(suites) == 0 {
-		return "", nil, fmt.Errorf("no Ginkgo suites found in %s", strings.Join(dirs, ", "))
+		return nil, fmt.Errorf("no Ginkgo suites found in %s", strings.Join(dirs, ", "))
 	}
 	fmt.Printf("  Found %d suite(s)\n\n", len(suites))
 
@@ -854,60 +805,50 @@ func createRPLaunchAndSaveState(
 	fmt.Printf("    - Mode:    %s\n", config.Mode)
 	fmt.Printf("\n  Creating launch...\n")
 
-	launchRS, err := client.StartLaunch(ctx, launchRQ)
+	launch, err := newReportingSession(client).StartLaunch(ctx, launchRQ)
 	if err != nil {
-		return "", nil, fmt.Errorf("failed to create launch: %w", err)
+		return nil, fmt.Errorf("failed to create launch: %w", err)
 	}
-	if launchRS.Id == nil || *launchRS.Id == "" {
-		return "", nil, fmt.Errorf(
-			"launch created but returned empty ID — check endpoint/project/api key",
-		)
-	}
-	launchID = *launchRS.Id
-	fmt.Printf("  Launch ID: %s\n\n", launchID)
-
-	sc := &rpagent.SuiteCache{Suites: make(map[string]string)}
+	fmt.Printf("  Launch ID: %s\n\n", launch.UUID())
+	rl := &rpLaunch{client: client, launch: launch, suites: map[string]*gorp.Item{}}
 
 	// From this point on, any error must finish/stop the launch to prevent orphans.
 	defer func() {
-		if retErr != nil && launchID != "" {
-			var ids []string
-			for _, id := range sc.Suites {
-				ids = append(ids, id)
-			}
-			stopLaunch(context.Background(), client, launchID, ids)
+		if retErr != nil {
+			rl.abort(context.Background())
 		}
 	}()
 
 	fmt.Printf("  Creating suites in ReportPortal:\n\n")
+	items := make([]*gorp.Item, 0, len(suites))
+	for _, suite := range suites {
+		items = append(items, launch.StartItem(nil, &openapi.StartTestItemRQ{
+			Name:      suite.Name,
+			StartTime: time.Now(),
+			HasStats:  boolPtr(true),
+			Type:      string(gorp.TestItemTypes.Suite),
+		}))
+	}
+	sc := &rpagent.SuiteCache{Suites: make(map[string]string)}
 	for i, suite := range suites {
-		suiteRS, err := client.StartTest(ctx, &openapi.StartTestItemRQ{
-			Uuid:       uuid.NewString(),
-			Name:       suite.Name,
-			StartTime:  time.Now(),
-			LaunchUuid: launchID,
-			HasStats:   boolPtr(true),
-			Type:       string(gorp.TestItemTypes.Suite),
-		})
-		if err != nil {
-			return launchID, nil, fmt.Errorf("failed to create suite %q: %w", suite.Name, err)
-		}
-		if suiteRS.Id == nil || *suiteRS.Id == "" {
-			return launchID, nil, fmt.Errorf("suite %q created but returned empty ID", suite.Name)
+		// The workers report under the suite as soon as its ID is in the suite cache.
+		if err := items[i].Wait(ctx); err != nil {
+			return nil, fmt.Errorf("failed to create suite %q: %w", suite.Name, err)
 		}
 		// Store the symlink-resolved path so workers (which also resolve symlinks) match.
 		resolvedDir := suite.Directory
 		if r, rerr := filepath.EvalSymlinks(suite.Directory); rerr == nil {
 			resolvedDir = r
 		}
-		sc.Suites[resolvedDir] = *suiteRS.Id
+		sc.Suites[resolvedDir] = items[i].UUID()
+		rl.suites[resolvedDir] = items[i]
 		fmt.Printf("    [%d/%d] Suite: %s\n", i+1, len(suites), suite.Name)
 		fmt.Printf("            Path:  %s\n", suite.RelativePath)
-		fmt.Printf("            ID:    %s\n\n", *suiteRS.Id)
+		fmt.Printf("            ID:    %s\n\n", items[i].UUID())
 	}
 
 	if err := rpagent.SaveSuiteCache(sessionID, sc); err != nil {
-		return launchID, nil, fmt.Errorf("failed to save suite cache: %w", err)
+		return nil, fmt.Errorf("failed to save suite cache: %w", err)
 	}
 	fmt.Printf("  Suite cache saved: %d suite(s)\n", len(sc.Suites))
 
@@ -918,22 +859,23 @@ func createRPLaunchAndSaveState(
 		Endpoint:   config.Endpoint,
 		Project:    config.Project,
 		LaunchName: config.LaunchName,
-		LaunchID:   launchID,
+		LaunchID:   launch.UUID(),
 		SessionID:  sessionID,
 	}
 	data, err := json.MarshalIndent(state, "", "  ")
 	if err != nil {
-		return launchID, nil, fmt.Errorf("failed to marshal state: %w", err)
+		return nil, fmt.Errorf("failed to marshal state: %w", err)
 	}
 	if err := os.WriteFile(statePath, data, 0o600); err != nil {
-		return launchID, nil, fmt.Errorf("failed to write state file: %w", err)
+		return nil, fmt.Errorf("failed to write state file: %w", err)
 	}
 	fmt.Printf("  Agent state saved: %s\n", filepath.Base(statePath))
-	return launchID, sc, nil
+	return rl, nil
 }
 
 func aggregateAndFinalizeLaunch(
 	ctx context.Context,
+	launch *rpLaunch,
 	hasSuiteFailures bool,
 	sessionID string,
 ) error {
@@ -1137,48 +1079,26 @@ func aggregateAndFinalizeLaunch(
 		return fmt.Errorf("failed to set aggregated results: %w", err)
 	}
 
-	if err := finishSuitesFromResults(ctx, sessionID, allStatuses, hasSuiteFailures); err != nil {
-		return fmt.Errorf("failed to finish suites: %w", err)
-	}
+	finishSuitesFromResults(launch, allStatuses, hasSuiteFailures)
 
-	if err := rpagent.FinalizeLaunch(ctx, hasSuiteFailures || totalFailed > 0); err != nil {
+	if err := rpagent.FinalizeLaunch(
+		ctx,
+		launch.launch,
+		hasSuiteFailures || totalFailed > 0,
+	); err != nil {
 		return fmt.Errorf("failed to finalize launch: %w", err)
 	}
 
 	return nil
 }
 
+// finishSuitesFromResults queues the finishes of the containers and suites, with the statuses
+// aggregated from the specs beneath them. rpagent.FinalizeLaunch sends them before the launch.
 func finishSuitesFromResults(
-	ctx context.Context,
-	sessionID string,
+	launch *rpLaunch,
 	allStatuses []rpagent.SharedSpecStatus,
 	hasSuiteFailures bool,
-) error {
-	suiteCache, err := rpagent.LoadSuiteCache(sessionID)
-	if err != nil {
-		return fmt.Errorf("failed to load suite cache: %w", err)
-	}
-
-	coordinator, err := rpagent.NewLaunchCoordinator(sessionID)
-	if err != nil {
-		return err
-	}
-	agentState, err := coordinator.LoadAgentState()
-	if err != nil {
-		return fmt.Errorf("failed to load agent state: %w", err)
-	}
-	config, err := rpagent.LoadRPConfig()
-	if err != nil {
-		return fmt.Errorf("failed to load config for API key: %w", err)
-	}
-
-	client := rpagent.NewReportingClient(
-		agentState.Endpoint,
-		agentState.Project,
-		config.APIKey,
-		config.Debug,
-	)
-
+) {
 	suiteResults := make(map[string][]rpagent.SharedSpecStatus)
 	for _, status := range allStatuses {
 		dir := status.SuiteDirectory
@@ -1199,29 +1119,17 @@ func finishSuitesFromResults(
 	// they can only be finished here. Left alone, ReportPortal closes them when the launch
 	// finishes: every container then ends at the launch's finish time with a status it
 	// guesses (it marks a container whose only spec was skipped as FAILED).
-	suiteIDs := make(map[string]bool, len(suiteCache.Suites))
-	for _, id := range suiteCache.Suites {
-		suiteIDs[id] = true
+	// When finish requests keep failing, ReportPortal is gone: the session stops sending, and the
+	// caller stops the launch.
+	suiteIDs := make(map[string]bool, len(launch.suites))
+	for _, suite := range launch.suites {
+		suiteIDs[suite.UUID()] = true
 	}
-	// Finish requests that keep failing mean ReportPortal is gone: stop instead of waiting
-	// out every remaining item (the caller then stops the launch).
-	streak := &failureStreak{}
-	if err := finishContainers(
-		ctx,
-		client,
-		agentState.LaunchID,
-		rpagent.AggregateContainers(allStatuses, suiteIDs),
-		streak,
-	); err != nil {
-		return err
-	}
+	finishContainers(launch.launch, rpagent.AggregateContainers(allStatuses, suiteIDs))
 
-	fmt.Printf("  Finishing %d suite(s)...\n\n", len(suiteCache.Suites))
+	fmt.Printf("  Finishing %d suite(s)...\n\n", len(launch.suites))
 
-	for suiteDir, suiteID := range suiteCache.Suites {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
+	for suiteDir, suite := range launch.suites {
 		results := suiteResults[suiteDir]
 		suiteStatus := gorp.Statuses.Passed
 
@@ -1263,30 +1171,18 @@ func finishSuitesFromResults(
 			suiteEnd = time.Now()
 		}
 		if notRunNote != "" {
-			if _, lerr := client.SaveLog(ctx, &openapi.SaveLogRQ{
-				ItemUuid:   ptr(suiteID),
-				LaunchUuid: agentState.LaunchID,
-				Level:      ptr("INFO"),
-				Time:       suiteEnd,
-				Message:    ptr(notRunNote),
-			}); lerr != nil {
-				fmt.Printf("  WARNING: failed to log not-run note for %s: %v\n", suiteID, lerr)
-			}
+			suite.Log(&openapi.SaveLogRQ{
+				Level:   ptr("INFO"),
+				Time:    suiteEnd,
+				Message: ptr(notRunNote),
+			})
 		}
-		_, err := client.FinishTest(ctx, suiteID, &openapi.FinishTestItemRQ{
-			EndTime:    suiteEnd,
-			Status:     ptr(string(suiteStatus)),
-			LaunchUuid: agentState.LaunchID,
+		suite.Finish(&openapi.FinishTestItemRQ{
+			EndTime: suiteEnd,
+			Status:  ptr(string(suiteStatus)),
 		})
-		if err != nil {
-			fmt.Printf("  WARNING: failed to finish suite %s: %v\n", suiteID, err)
-		}
-		if gerr := streak.note(err); gerr != nil {
-			return gerr
-		}
 	}
 	fmt.Printf("\n")
-	return nil
 }
 
 func showVersion() {
@@ -1580,43 +1476,25 @@ func showConfigHelp() {
 	fmt.Println()
 }
 
-// finishContainers finishes Describe/Context items, deepest first (ReportPortal does not
-// let an item finish before its children), each with the status and end time aggregated
-// from its specs. It stops early, with ctx's error or errReportPortalNotResponding, when
-// finalization is canceled or finish requests keep failing.
-func finishContainers(
-	ctx context.Context,
-	client *gorp.ReportingClient,
-	launchID string,
-	containers []rpagent.ContainerResult,
-	streak *failureStreak,
-) error {
+// finishContainers queues the finishes of Describe/Context items, deepest first (ReportPortal does
+// not let an item finish before its children), each with the status and end time aggregated from
+// its specs. The workers started them, so the wrapper finishes them through handles.
+func finishContainers(launch *gorp.Launch, containers []rpagent.ContainerResult) {
 	if len(containers) == 0 {
-		return nil
+		return
 	}
 	fmt.Printf("  Finishing %d container(s)...\n", len(containers))
 	for _, c := range containers {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
 		end := c.End
 		if end.IsZero() {
 			end = time.Now()
 		}
-		_, err := client.FinishTest(ctx, c.ID, &openapi.FinishTestItemRQ{
-			EndTime:    end,
-			Status:     ptr(string(c.Status)),
-			LaunchUuid: launchID,
+		launch.Item(c.ID).Finish(&openapi.FinishTestItemRQ{
+			EndTime: end,
+			Status:  ptr(string(c.Status)),
 		})
-		if err != nil {
-			fmt.Printf("  WARNING: failed to finish container %s: %v\n", c.ID, err)
-		}
-		if gerr := streak.note(err); gerr != nil {
-			return gerr
-		}
 	}
 	fmt.Printf("\n")
-	return nil
 }
 
 // splitFixtureResults separates failed BeforeSuite/AfterSuite records from spec results.

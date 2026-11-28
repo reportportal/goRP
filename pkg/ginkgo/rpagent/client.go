@@ -15,8 +15,13 @@ const httpTimeout = 30 * time.Second
 
 // NewReportingClient builds a goRP ReportingClient that authenticates with an API key.
 // endpoint may carry a trailing slash or "/api" suffix; both are stripped.
-// When debug is true, request/response bodies are written to rp-agent.log.
-func NewReportingClient(endpoint, project, apiKey string, debug bool) *gorp.ReportingClient {
+// When debug is true, request/response bodies are written to rp-agent.log. opts are passed to
+// gorp.NewReportingClient.
+func NewReportingClient(
+	endpoint, project, apiKey string,
+	debug bool,
+	opts ...gorp.Option,
+) *gorp.ReportingClient {
 	host := strings.TrimSuffix(strings.TrimRight(endpoint, "/"), "/api")
 	auth := gorp.WithApiKeyAuth(context.Background(), apiKey)
 
@@ -30,7 +35,7 @@ func NewReportingClient(endpoint, project, apiKey string, debug bool) *gorp.Repo
 		}
 		return c
 	}
-	return gorp.NewReportingClient(host, project, option)
+	return gorp.NewReportingClient(host, project, option, opts...)
 }
 
 // loggingTransport records HTTP exchanges in rp-agent.log. Headers are never logged,

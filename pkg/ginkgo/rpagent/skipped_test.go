@@ -80,6 +80,7 @@ func TestFinishTestSendsIssueOnlyWhenAsked(t *testing.T) {
 	})
 	tl.FinishTest("plain", gorp.Statuses.Skipped, "id-1", time.Time{})
 	tl.FinishTestNotIssue("quiet", gorp.Statuses.Skipped, "id-2", time.Time{})
+	flush(t, tl)
 
 	if len(got) != 2 {
 		t.Fatalf("requests = %d, want 2", len(got))

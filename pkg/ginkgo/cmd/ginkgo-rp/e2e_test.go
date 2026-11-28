@@ -22,7 +22,8 @@ import (
 	"time"
 )
 
-// fakeRP is a minimal ReportPortal: it hands out IDs and records what the agent sent.
+// fakeRP is a minimal ReportPortal: it stores items under the UUIDs the agent chose and
+// records what the agent sent.
 type fakeRP struct {
 	srv *httptest.Server
 
@@ -134,13 +135,17 @@ func (f *fakeRP) handle(w http.ResponseWriter, r *http.Request) {
 		reply(`{}`)
 	case r.Method == http.MethodPost && strings.Contains(path, "/item"):
 		var rq struct {
+			UUID       string
 			Name       string
 			Retry      bool
 			RetryOf    string
 			Attributes []struct{ Key, Value string }
 		}
 		_ = json.Unmarshal(body, &rq)
-		id := next()
+		id := rq.UUID // ReportPortal answers with the UUID the client chose
+		if id == "" {
+			id = next()
+		}
 		f.items[id] = rq.Name
 		f.starts = append(f.starts, rq.Name)
 		attrs := map[string]string{}

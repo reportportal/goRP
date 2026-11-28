@@ -2,7 +2,6 @@ package rpagent
 
 import (
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -170,16 +169,13 @@ func TestHierarchyIdentityIsStableAcrossLaunches(t *testing.T) {
 
 	var mu sync.Mutex
 	var captured []openapi.StartTestItemRQ
-	var seq int
 	tl := newTestListener(t, func(w http.ResponseWriter, r *http.Request) {
 		var rq openapi.StartTestItemRQ
 		_ = json.NewDecoder(r.Body).Decode(&rq)
 		mu.Lock()
 		captured = append(captured, rq)
-		seq++
-		id := fmt.Sprintf("item-%d", seq)
 		mu.Unlock()
-		writeJSON(w, `{"id":"`+id+`"}`)
+		writeJSON(w, `{"id":"`+rq.Uuid+`"}`)
 	})
 
 	wd, err := os.Getwd()
@@ -205,7 +201,8 @@ func TestHierarchyIdentityIsStableAcrossLaunches(t *testing.T) {
 			t.Fatal(err)
 		}
 		ccm := lc.NewContainerCacheManager()
-		ProcessSpecWithHierarchyAndReturnIDs(nil, tl, spec, suiteID, ccm, nil)
+		ProcessSpecWithHierarchyAndReturnIDs(tl, spec, suiteID, ccm, nil)
+		flush(t, tl)
 		mu.Lock()
 		defer mu.Unlock()
 		return append([]openapi.StartTestItemRQ(nil), captured...)
@@ -362,6 +359,7 @@ func TestOverLongIdentityKeepsUniqueIDOfTheFullID(t *testing.T) {
 		writeJSON(w, `{"id":"x"}`)
 	})
 	tl.Start(StartItem{Name: "n", Type: "STEP", Identity: long})
+	flush(t, tl)
 
 	if sent.TestCaseId == nil || sent.UniqueId == nil {
 		t.Fatalf("identity was not sent: %+v", sent)

@@ -3,74 +3,18 @@ package rpagent
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"log"
-	"math/rand"
-	"net"
 	"net/http"
 	"os"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
-
-	"github.com/google/uuid"
 
 	"github.com/reportportal/goRP/v5/pkg/gorp"
 	"github.com/reportportal/goRP/v5/pkg/openapi"
 )
-
-// isRetriableError reports whether an error is a transient failure worth retrying:
-// HTTP 5xx and 429, timeouts, connection refused/reset, DNS failures, and a connection
-// that closed mid-response. Everything else (4xx, cancellation, bad requests) is final.
-func isRetriableError(err error) bool {
-	if err == nil {
-		return false
-	}
-	var httpErr *gorp.HTTPError
-	if errors.As(err, &httpErr) {
-		return httpErr.StatusCode >= 500 || httpErr.StatusCode == 429
-	}
-	if errors.Is(err, context.Canceled) {
-		return false
-	}
-	if errors.Is(err, context.DeadlineExceeded) ||
-		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
-		errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET) ||
-		errors.Is(err, syscall.ECONNABORTED) || errors.Is(err, syscall.EPIPE) {
-		return true
-	}
-	var dnsErr *net.DNSError
-	if errors.As(err, &dnsErr) {
-		return true
-	}
-	var netErr net.Error
-	return errors.As(err, &netErr) && netErr.Timeout()
-}
-
-// retry runs f up to attempts times with exponential backoff + jitter.
-// It stops early on non-retriable errors.
-func retry(attempts int, baseDelay time.Duration, f func() error) error {
-	var err error
-	for i := 0; i < attempts; i++ {
-		if err = f(); err == nil {
-			return nil
-		}
-		if !isRetriableError(err) {
-			return err
-		}
-		if i == attempts-1 {
-			break
-		}
-		backoff := baseDelay * time.Duration(1<<uint(i))
-		jitter := time.Duration(rand.Int63n(int64(backoff)/2 + 1)) //nolint:gosec
-		log.Printf("retrying in %v (attempt %d/%d): %v", backoff+jitter, i+2, attempts, err)
-		time.Sleep(backoff + jitter)
-	}
-	return fmt.Errorf("after %d attempts, last error: %w", attempts, err)
-}
 
 // orNow returns t, or the current time when t is the zero value.
 func orNow(t time.Time) time.Time {
@@ -117,35 +61,56 @@ func setNotIssue(rq *openapi.FinishTestItemRQ) {
 	}
 }
 
-// TestListener wraps the ReportPortal client with retry logic and convenience methods.
+// TestListener builds the requests of a worker and reports them through a gorp.Session that is
+// attached to the launch of the wrapper. The session sends them in order, in the background; its
+// errors are logged as warnings and never fail a spec.
 type TestListener struct {
-	client     *gorp.ReportingClient
-	launchUuid string
-	launchName string
+	session *gorp.Session
+	launch  *gorp.Launch // nil when the session could not attach: the listener does nothing
 
-	mu      sync.Mutex
-	pending []*openapi.SaveLogRQ // queued by QueueLog, sent by FlushLogs
+	mu sync.Mutex
+	// items are the items this process started and has not finished yet, by UUID. Any other UUID
+	// (a suite of the wrapper, a container another worker created) is reported to as a handle.
+	items map[string]*gorp.Item
 }
 
-// NewTestListener creates a TestListener.
+// NewTestListener attaches a reporting session to the launch launchUuid, which the wrapper owns:
+// the listener never finishes it. No request is sent. Close the listener when the suite is done.
 func NewTestListener(client *gorp.ReportingClient, launchUuid, launchName string) *TestListener {
-	return &TestListener{client: client, launchUuid: launchUuid, launchName: launchName}
+	tl := &TestListener{
+		session: gorp.NewSession(client, gorp.WithErrorHandler(func(err error) {
+			log.Printf("WARNING: ReportPortal: %v", err)
+		})),
+		items: map[string]*gorp.Item{},
+	}
+	l, err := tl.session.AttachLaunch(launchUuid)
+	if err != nil {
+		log.Printf("WARNING: nothing is reported to launch %q: %v", launchName, err)
+		return tl
+	}
+	tl.launch = l
+	return tl
 }
 
-// FinishSuite finishes a suite item.
-func (tl *TestListener) FinishSuite(name string, status gorp.Status, id string) {
-	if id == "" {
-		log.Printf("no suite ID for %q, skipping finish", name)
-		return
+// item returns the item with the UUID id: the one this process started, or a handle.
+func (tl *TestListener) item(id string) *gorp.Item {
+	tl.mu.Lock()
+	defer tl.mu.Unlock()
+	if it, ok := tl.items[id]; ok {
+		return it
 	}
-	_, err := tl.client.FinishTest(context.Background(), id, &openapi.FinishTestItemRQ{
-		EndTime:    time.Now(),
-		Status:     statusPtr(status),
-		LaunchUuid: tl.launchUuid,
-	})
-	if err != nil {
-		log.Printf("failed to finish suite %q: %v", name, err)
-	}
+	return tl.launch.Item(id)
+}
+
+// Flush waits until everything reported so far was sent, or ctx is done. It returns the errors
+// not returned yet; they were logged already.
+func (tl *TestListener) Flush(ctx context.Context) error {
+	return tl.session.Flush(ctx)
+}
+
+// Close sends what is left and stops the session, see gorp.Session.Close.
+func (tl *TestListener) Close(ctx context.Context) error {
+	return tl.session.Close(ctx)
 }
 
 // StartItem describes a test item to start in ReportPortal.
@@ -170,21 +135,18 @@ type StartItem struct {
 	RetryOf string
 }
 
-// Start starts a test item and returns its ReportPortal ID, or "" on failure.
+// Start queues the start of a test item and returns its UUID at once, or "" when the listener
+// reports nothing. Items started under it are sent after it; if its start fails, they are not
+// sent at all (the session logs why).
 func (tl *TestListener) Start(item StartItem) string {
-	// The item's own UUID is generated once per start request and reused across
-	// retries: if the server created the item but the response was lost, the retry
-	// is deduplicated by RP instead of creating a duplicate. It is intentionally
-	// random per launch; test matching across launches uses Identity instead.
-	clientUUID := uuid.New()
-
+	if tl.launch == nil {
+		return ""
+	}
 	rq := &openapi.StartTestItemRQ{
-		Uuid:       clientUUID.String(),
-		Name:       boundedName(item.Name),
-		StartTime:  orNow(item.StartTime),
-		LaunchUuid: tl.launchUuid,
-		HasStats:   boolPtr(!item.NoStats),
-		Type:       string(item.Type),
+		Name:      item.Name,
+		StartTime: orNow(item.StartTime),
+		HasStats:  boolPtr(!item.NoStats),
+		Type:      string(item.Type),
 	}
 	setParameters(rq, item.Parameters)
 	if item.RetryOf != "" {
@@ -192,7 +154,8 @@ func (tl *TestListener) Start(item StartItem) string {
 		rq.RetryOf = strPtr(item.RetryOf)
 	}
 	if item.Identity.TestCaseID != "" {
-		rq.TestCaseId = strPtr(boundedID(item.Identity.TestCaseID))
+		// ReportPortal would cut a longer one itself, and two long IDs could then collide.
+		rq.TestCaseId = strPtr(gorp.BoundedID(item.Identity.TestCaseID, gorp.MaxTestCaseIDLength))
 		rq.UniqueId = strPtr(item.Identity.uniqueID())
 	}
 	if item.Identity.CodeRef != "" {
@@ -219,25 +182,29 @@ func (tl *TestListener) Start(item StartItem) string {
 		rq.Attributes = append(rq.Attributes, openapi.ItemAttributesRQ{Value: l})
 	}
 
-	var rs *openapi.EntryCreatedAsyncRS
-	err := retry(3, 200*time.Millisecond, func() error {
-		var e error
-		if item.ParentID != "" {
-			rs, e = tl.client.StartChildTest(context.Background(), item.ParentID, rq)
-		} else {
-			rs, e = tl.client.StartTest(context.Background(), rq)
-		}
-		return e
-	})
-	if err != nil {
-		log.Printf("WARNING: failed to start test %q after retries: %v", item.Name, err)
+	var parent *gorp.Item
+	if item.ParentID != "" {
+		parent = tl.item(item.ParentID)
+	}
+	it := tl.launch.StartItem(parent, rq)
+	tl.mu.Lock()
+	tl.items[it.UUID()] = it
+	tl.mu.Unlock()
+	return it.UUID()
+}
+
+// StartAndWait is Start that waits until ReportPortal answered the start, or ctx is done. It
+// returns "" when the item was not started. Use it before the UUID is given to other processes.
+func (tl *TestListener) StartAndWait(ctx context.Context, item StartItem) string {
+	id := tl.Start(item)
+	if id == "" {
 		return ""
 	}
-	if rs == nil || rs.Id == nil {
-		log.Printf("WARNING: start test %q returned no item ID", item.Name)
+	if err := tl.item(id).Wait(ctx); err != nil {
+		log.Printf("WARNING: %q was not started in ReportPortal: %v", item.Name, err)
 		return ""
 	}
-	return *rs.Id
+	return id
 }
 
 // notIssueType is the issue type that tells ReportPortal a skipped or failed item is not a
@@ -267,102 +234,47 @@ func (tl *TestListener) finishItem(
 	end time.Time,
 	notIssue bool,
 ) {
-	if id == "" {
+	if id == "" || tl.launch == nil {
 		log.Printf("no test ID for %q, skipping finish", name)
 		return
 	}
-	end = orNow(end)
 	rq := &openapi.FinishTestItemRQ{
-		EndTime:    end,
-		Status:     statusPtr(status),
-		LaunchUuid: tl.launchUuid,
+		EndTime: orNow(end),
+		Status:  statusPtr(status),
 	}
 	if notIssue {
 		setNotIssue(rq)
 	}
-	err := retry(3, 200*time.Millisecond, func() error {
-		_, e := tl.client.FinishTest(context.Background(), id, rq)
-		return e
-	})
-	if err != nil {
-		log.Printf("WARNING: failed to finish test %q after retries: %v", name, err)
-	}
-}
-
-// SendLog sends a log entry to the given test item. at is when the entry was
-// really emitted; zero means now.
-func (tl *TestListener) SendLog(itemID, level, message string, at time.Time) error {
-	at = orNow(at)
-	return retry(3, 200*time.Millisecond, func() error {
-		_, e := tl.client.SaveLog(context.Background(), &openapi.SaveLogRQ{
-			ItemUuid:   strPtr(itemID),
-			LaunchUuid: tl.launchUuid,
-			Level:      strPtr(level),
-			Time:       at,
-			Message:    strPtr(message),
-		})
-		return e
-	})
-}
-
-// maxBatchLogs and maxBatchBytes bound one batch request.
-const (
-	maxBatchLogs  = 200
-	maxBatchBytes = 2 << 20
-)
-
-// QueueLog adds a log to the pending batch. Nothing is sent until FlushLogs.
-func (tl *TestListener) QueueLog(itemID, level, message string, at time.Time) {
+	it := tl.item(id)
 	tl.mu.Lock()
-	defer tl.mu.Unlock()
-	tl.pending = append(tl.pending, &openapi.SaveLogRQ{
-		// A fixed UUID per log lets ReportPortal drop a duplicate if a retried batch
-		// was in fact already stored.
-		Uuid:       strPtr(uuid.NewString()),
-		ItemUuid:   strPtr(itemID),
-		LaunchUuid: tl.launchUuid,
-		Level:      strPtr(level),
-		Time:       orNow(at),
-		Message:    strPtr(message),
-	})
-}
-
-// FlushLogs sends the queued logs, in as few batch requests as the size limits allow.
-// Logs that could not be sent are dropped after the retries, and the error returned.
-func (tl *TestListener) FlushLogs() error {
-	tl.mu.Lock()
-	logs := tl.pending
-	tl.pending = nil
+	delete(tl.items, id)
 	tl.mu.Unlock()
-
-	var firstErr error
-	for len(logs) > 0 {
-		n, size := 0, 0
-		for n < len(logs) && n < maxBatchLogs {
-			size += len(*logs[n].Message)
-			if n > 0 && size > maxBatchBytes {
-				break
-			}
-			n++
-		}
-		batch := logs[:n]
-		logs = logs[n:]
-		err := retry(3, 200*time.Millisecond, func() error {
-			_, e := tl.client.SaveLogs(context.Background(), batch...)
-			return e
-		})
-		if err != nil && firstErr == nil {
-			firstErr = err
-		}
-	}
-	return firstErr
+	it.Finish(rq)
 }
 
-// SendAttachmentLog streams a file to ReportPortal as a multipart log attachment.
+// QueueLog queues a log of the item itemID. at is when the entry was really emitted; zero means
+// now. It is sent after the start of the item was answered.
+func (tl *TestListener) QueueLog(itemID, level, message string, at time.Time) {
+	if itemID == "" || tl.launch == nil {
+		return
+	}
+	tl.item(itemID).Log(&openapi.SaveLogRQ{
+		Level:   strPtr(level),
+		Time:    orNow(at),
+		Message: strPtr(message),
+	})
+}
+
+// SendAttachmentLog queues a file, a temp copy the agent made, as a log attachment of the item
+// itemID. The file is opened again when the session sends it, and removed then; if the log is
+// never sent (its item was not started, ReportPortal stopped answering), it stays closed.
 func (tl *TestListener) SendAttachmentLog(
 	itemID, level, message, filePath, originalFilename string,
 	at time.Time,
-) error {
+) {
+	if itemID == "" || tl.launch == nil {
+		return
+	}
 	at = orNow(at)
 	file, err := os.Open(filePath)
 	if err != nil {
@@ -373,32 +285,24 @@ func (tl *TestListener) SendAttachmentLog(
 			message,
 		)
 		log.Printf("ERROR: %s", errMsg)
-		return tl.SendLog(itemID, gorp.LogLevelError, errMsg, at)
+		tl.QueueLog(itemID, gorp.LogLevelError, errMsg, at)
+		return
 	}
-	defer func() { _ = file.Close() }()
-
 	fileInfo, err := file.Stat()
+	// Detect content type from first 512 bytes without loading the whole file.
+	buf := make([]byte, 512)
+	n, _ := file.Read(buf)
+	_ = file.Close()
 	if err != nil {
-		return tl.SendLog(
+		tl.QueueLog(
 			itemID,
 			gorp.LogLevelError,
 			fmt.Sprintf("failed to stat attachment %s: %v", originalFilename, err),
 			at,
 		)
+		return
 	}
-
-	// Detect content type from first 512 bytes without loading the whole file.
-	buf := make([]byte, 512)
-	n, _ := file.Read(buf)
 	contentType := http.DetectContentType(buf[:n])
-	if _, err := file.Seek(0, 0); err != nil {
-		return tl.SendLog(
-			itemID,
-			gorp.LogLevelError,
-			fmt.Sprintf("failed to seek attachment %s: %v", originalFilename, err),
-			at,
-		)
-	}
 
 	LogVerboseOperation(
 		fmt.Sprintf(
@@ -409,54 +313,49 @@ func (tl *TestListener) SendAttachmentLog(
 		),
 	)
 
-	logRQ := &openapi.SaveLogRQ{
-		ItemUuid:   strPtr(itemID),
-		LaunchUuid: tl.launchUuid,
-		Level:      strPtr(level),
-		Time:       at,
-		Message:    strPtr(message),
-		File:       &openapi.File{Name: strPtr(originalFilename)},
-	}
-	multipart := &gorp.ReaderMultipart{
-		FileName:    originalFilename,
-		ContentType: contentType,
-		Reader:      file,
-	}
-
-	err = retry(3, 200*time.Millisecond, func() error {
-		if _, se := file.Seek(0, 0); se != nil {
-			return se
-		}
-		_, e := tl.client.SaveLogMultipart(
-			context.Background(),
-			[]*openapi.SaveLogRQ{logRQ},
-			[]gorp.Multipart{multipart},
-		)
-		return e
-	})
-	if err != nil {
-		log.Printf("ERROR: multipart upload failed after retries: %v", err)
-		return tl.SendLog(
-			itemID,
-			level,
-			fmt.Sprintf("%s\n[attachment %s could not be uploaded]", message, originalFilename),
-			at,
-		)
-	}
-
-	_ = os.Remove(filePath)
-	return nil
+	tl.item(itemID).Log(
+		&openapi.SaveLogRQ{
+			Level:   strPtr(level),
+			Time:    at,
+			Message: strPtr(message),
+			File:    &openapi.File{Name: strPtr(originalFilename)},
+		},
+		&gorp.ReaderMultipart{
+			FileName:    originalFilename,
+			ContentType: contentType,
+			Reader:      &stagedFile{path: filePath},
+		},
+	)
 }
 
-// SendLaunchLog sends a log entry at the launch level (not tied to a test item).
-func (tl *TestListener) SendLaunchLog(level, message string) error {
-	_, err := tl.client.SaveLog(context.Background(), &openapi.SaveLogRQ{
-		LaunchUuid: tl.launchUuid,
-		Level:      strPtr(level),
-		Time:       time.Now(),
-		Message:    strPtr(message),
-	})
-	return err
+// stagedFile reads a staged attachment: it opens the file at the first Read, when the session
+// sends the log, and closes and removes it at the end (or at an error). The session reads an
+// attachment once and never sends a log again. A log that is dropped never opens its file.
+type stagedFile struct {
+	path string
+	file *os.File
+	done bool
+}
+
+func (f *stagedFile) Read(p []byte) (int, error) {
+	if f.done {
+		return 0, io.EOF
+	}
+	if f.file == nil {
+		file, err := os.Open(f.path)
+		if err != nil {
+			f.done = true
+			return 0, err
+		}
+		f.file = file
+	}
+	n, err := f.file.Read(p)
+	if err != nil {
+		_ = f.file.Close()
+		_ = os.Remove(f.path)
+		f.file, f.done = nil, true
+	}
+	return n, err
 }
 
 // MapGinkgoStateToStatus converts a Ginkgo spec state string to a ReportPortal Status.

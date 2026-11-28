@@ -149,24 +149,27 @@ func TestFinishSpecHierarchyUsesGinkgoTimeline(t *testing.T) {
 	finishes := map[string]time.Time{}   // item id -> end
 	statuses := map[string]string{}      // item id -> final status
 	var logs []openapi.SaveLogRQ
-	var stepSeq int
+	aliasOf := aliases{prefix: "step-"}
 	tl := newTestListener(t, func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
 		switch {
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/log"):
-			logs = append(logs, decodeLogRQs(t, r)...)
+			for _, l := range decodeLogRQs(t, r) {
+				l.ItemUuid = openapi.PtrString(aliasOf.of(*l.ItemUuid))
+				logs = append(logs, l)
+			}
 			writeJSON(w, `{}`)
 		case r.Method == http.MethodPost:
 			var rq openapi.StartTestItemRQ
 			_ = json.NewDecoder(r.Body).Decode(&rq)
 			stepStarts[rq.Name] = rq.StartTime
-			stepSeq++
-			writeJSON(w, `{"id":"step-`+string(rune('0'+stepSeq))+`"}`)
+			aliasOf.add(rq.Uuid)
+			writeJSON(w, `{"id":"`+rq.Uuid+`"}`)
 		case r.Method == http.MethodPut:
 			var rq openapi.FinishTestItemRQ
 			_ = json.NewDecoder(r.Body).Decode(&rq)
-			id := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+			id := aliasOf.of(r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:])
 			finishes[id] = rq.EndTime
 			if rq.Status != nil {
 				statuses[id] = *rq.Status
@@ -175,9 +178,9 @@ func TestFinishSpecHierarchyUsesGinkgoTimeline(t *testing.T) {
 		}
 	})
 
-	oldClient, oldListener := globalClient, globalListener
-	globalClient, globalListener = tl.client, tl
-	t.Cleanup(func() { globalClient, globalListener = oldClient, oldListener })
+	oldListener := globalListener
+	globalListener = tl
+	t.Cleanup(func() { globalListener = oldListener })
 
 	spec := types.SpecReport{
 		ContainerHierarchyTexts: []string{"C"},
@@ -216,6 +219,7 @@ func TestFinishSpecHierarchyUsesGinkgoTimeline(t *testing.T) {
 	t.Cleanup(func() { activeHierarchies.Delete(spec.FullText()) })
 
 	finishSpecHierarchy(spec)
+	flush(t, globalListener)
 
 	if !stepStarts["one"].Equal(at(10)) || !stepStarts["two"].Equal(at(40)) {
 		t.Errorf("step starts = %v", stepStarts)

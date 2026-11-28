@@ -3,6 +3,7 @@ package rpagent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/onsi/ginkgo/v2/types"
 
@@ -62,7 +64,7 @@ func newFlowListener(t *testing.T) *flowServer {
 			var rq openapi.StartTestItemRQ
 			_ = json.NewDecoder(r.Body).Decode(&rq)
 			fs.seq++
-			id := fmt.Sprintf("item-%d", fs.seq)
+			id := rq.Uuid // ReportPortal answers with the UUID the client chose
 			attrs := map[string]string{}
 			for _, a := range rq.Attributes {
 				if a.Key != nil {
@@ -94,9 +96,9 @@ func newFlowListener(t *testing.T) *flowServer {
 			writeJSON(w, `{}`)
 		}
 	})
-	oldClient, oldListener := globalClient, globalListener
-	globalClient, globalListener = tl.client, tl
-	t.Cleanup(func() { globalClient, globalListener = oldClient, oldListener })
+	oldListener := globalListener
+	globalListener = tl
+	t.Cleanup(func() { globalListener = oldListener })
 	return fs
 }
 
@@ -187,6 +189,7 @@ func TestFinishSpecHierarchyReportsEachFlakeAttemptAsALinkedRetry(t *testing.T) 
 	}
 	storeActive(t, spec)
 	finishSpecHierarchy(spec)
+	flush(t, globalListener)
 
 	// Attempt 1 reuses the item ReportBeforeEach started, so the only start of the spec's
 	// name is the retry of it.
@@ -253,6 +256,7 @@ func TestFinishSpecHierarchyKeepsRepetitionsInOneItem(t *testing.T) {
 	}
 	storeActive(t, spec)
 	finishSpecHierarchy(spec)
+	flush(t, globalListener)
 
 	for _, s := range fs.starts {
 		if s.Retry {
@@ -296,6 +300,7 @@ func TestRPLogEntriesKeepTheirLevelAndMalformedOnesAreSkipped(t *testing.T) {
 	}
 	storeActive(t, spec)
 	finishSpecHierarchy(spec)
+	flush(t, globalListener)
 
 	msgs := fs.messages("spec-item")
 	for _, want := range []string{
@@ -351,6 +356,7 @@ func TestAttachmentEntriesAreUploadedOrExplained(t *testing.T) {
 	}
 	storeActive(t, spec)
 	finishSpecHierarchy(spec)
+	flush(t, globalListener)
 
 	if fs.uploads != 1 {
 		t.Errorf("uploads = %d, want exactly the one valid attachment", fs.uploads)
@@ -390,6 +396,7 @@ func TestStartSpecHierarchySendsPriorityRefAndLabels(t *testing.T) {
 		LeafNodeLabels:          []string{"smoke"},
 	}
 	ids := startSpecHierarchy(spec, []*Parameter{{Key: "card", Value: "visa"}}, &level, "PAY-1")
+	flush(t, globalListener)
 	if ids.StepID == "" || len(ids.ContainerIDs) != 1 {
 		t.Fatalf("ids = %+v, want a spec item under one container", ids)
 	}
@@ -411,39 +418,50 @@ func TestFinalizeLaunchClosesTheLaunchAndPrintsTheServersLink(t *testing.T) {
 	const session = "finalize-test"
 	t.Setenv("RP_SESSION_ID", session)
 
+	var mu sync.Mutex
 	var status string
 	var finishes int
 	srv := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/finish") {
 			var rq openapi.FinishExecutionRQ
 			_ = json.NewDecoder(r.Body).Decode(&rq)
+			mu.Lock()
 			finishes++
 			if rq.Status != nil {
 				status = *rq.Status
 			}
+			mu.Unlock()
 			writeJSON(w, `{"id":"L1","link":"http://rp/ui/#p/launches/all/L1"}`)
 			return
 		}
-		writeJSON(w, `{}`)
+		writeJSON(w, `{"id":"L1"}`)
 	})
-	t.Setenv("RP_ENDPOINT", srv.URL)
-	t.Setenv("RP_PROJECT", "p")
-	t.Setenv("RP_API_KEY", "k")
-	t.Setenv("RP_CONFIG_FILE", filepath.Join(t.TempDir(), "none.properties"))
-
-	if err := FinalizeLaunch(context.Background(), false); err == nil {
-		t.Error("finalizing without an agent state file must fail")
+	// launch is a launch the wrapper started, as FinalizeLaunch gets it
+	launch := func() *gorp.Launch {
+		s := gorp.NewSession(NewReportingClient(srv.URL, "p", "k", false))
+		l, err := s.StartLaunch(
+			context.Background(),
+			&openapi.StartLaunchRQ{Name: "L", StartTime: time.Now()},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = s.Close(context.Background()) })
+		return l
+	}
+	lastStatus := func() (string, int) {
+		mu.Lock()
+		defer mu.Unlock()
+		return status, finishes
 	}
 
 	lc, _ := NewLaunchCoordinator(session)
-	state, _ := json.Marshal(
-		AgentState{Endpoint: srv.URL, Project: "p", LaunchID: "L1", SessionID: session},
-	)
-	if err := os.WriteFile(lc.stateFile, state, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := FinalizeLaunch(context.Background(), false); err == nil {
-		t.Error("finalizing without aggregated results must fail")
+	if err := FinalizeLaunch(
+		context.Background(),
+		launch(),
+		false,
+	); !errors.Is(err, gorp.ErrLaunchNotFinished) {
+		t.Errorf("finalizing without aggregated results must fail, got %v", err)
 	}
 
 	passed := []SharedSpecStatus{
@@ -454,18 +472,19 @@ func TestFinalizeLaunchClosesTheLaunchAndPrintsTheServersLink(t *testing.T) {
 		t.Fatal(err)
 	}
 	out := captureStdout(t, func() {
-		if err := FinalizeLaunch(context.Background(), false); err != nil {
+		if err := FinalizeLaunch(context.Background(), launch(), false); err != nil {
 			t.Fatal(err)
 		}
 	})
-	if status != "PASSED" || !strings.Contains(out, "launch L1 finalized (2 total tests)") ||
+	if st, _ := lastStatus(); st != "PASSED" ||
+		!strings.Contains(out, "launch L1 finalized (2 total tests)") ||
 		!strings.Contains(out, "→ http://rp/ui/#p/launches/all/L1") {
-		t.Errorf("status=%q output=%q", status, out)
+		t.Errorf("status=%q output=%q", st, out)
 	}
 
-	captureStdout(t, func() { _ = FinalizeLaunch(context.Background(), true) })
-	if status != "FAILED" {
-		t.Errorf("forceFailed must finish the launch FAILED, got %q", status)
+	captureStdout(t, func() { _ = FinalizeLaunch(context.Background(), launch(), true) })
+	if st, _ := lastStatus(); st != "FAILED" {
+		t.Errorf("forceFailed must finish the launch FAILED, got %q", st)
 	}
 	failed := append(
 		passed,
@@ -473,25 +492,26 @@ func TestFinalizeLaunchClosesTheLaunchAndPrintsTheServersLink(t *testing.T) {
 		SharedSpecStatus{SpecName: "d", Status: "skipped"},
 	)
 	_ = lc.SetAggregatedResults(failed)
-	captureStdout(t, func() { _ = FinalizeLaunch(context.Background(), false) })
-	if status != "FAILED" {
-		t.Errorf("a failed spec must finish the launch FAILED, got %q", status)
+	captureStdout(t, func() { _ = FinalizeLaunch(context.Background(), launch(), false) })
+	if st, _ := lastStatus(); st != "FAILED" {
+		t.Errorf("a failed spec must finish the launch FAILED, got %q", st)
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	before := finishes
-	if err := FinalizeLaunch(ctx, false); err == nil || finishes != before {
+	_, before := lastStatus()
+	err := FinalizeLaunch(ctx, launch(), false)
+	if _, after := lastStatus(); !errors.Is(err, gorp.ErrLaunchNotFinished) || after != before {
 		t.Errorf(
 			"a canceled context must stop finalization (err=%v, finishes %d -> %d)",
 			err,
 			before,
-			finishes,
+			after,
 		)
 	}
 
 	t.Setenv("RP_SESSION_ID", "")
-	if err := FinalizeLaunch(context.Background(), false); err == nil {
+	if err := FinalizeLaunch(context.Background(), launch(), false); err == nil {
 		t.Error("finalizing without a session must fail")
 	}
 }

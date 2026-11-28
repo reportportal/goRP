@@ -148,13 +148,7 @@ func reportFixtureFailure(f fixtureFailure, notRun int) {
 			f.message,
 			notRunNote(f, notRun),
 		)
-		if err := globalListener.SendLog(id, gorp.LogLevelError, msg, end); err != nil {
-			log.Printf(
-				"WARNING: failed to send the %s failure log to ReportPortal: %v",
-				f.name,
-				err,
-			)
-		}
+		globalListener.QueueLog(id, gorp.LogLevelError, msg, end)
 		globalListener.FinishTest(f.name, status, id, end)
 	}
 

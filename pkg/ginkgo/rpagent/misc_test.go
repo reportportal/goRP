@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -173,20 +174,20 @@ func TestFindProjectRootWalksUpAndFailsWithoutGoMod(t *testing.T) {
 func filepathBase(p string) string { return filepath.Base(filepath.Clean(p)) }
 
 func TestFinishItemGivesUpAfterRetriesWithoutPanicking(t *testing.T) {
-	var calls int
+	var calls atomic.Int32
 	tl := newTestListener(t, func(w http.ResponseWriter, r *http.Request) {
-		calls++
+		calls.Add(1)
 		w.WriteHeader(http.StatusServiceUnavailable)
-	})
+	}, workerRetry)
 	start := time.Now()
 	tl.FinishTest("x", gorp.Statuses.Passed, "id", time.Time{})
-	if calls != 3 {
-		t.Errorf("finish attempts = %d, want 3", calls)
+	flush(t, tl)
+	if n := calls.Load(); n != 3 {
+		t.Errorf("finish attempts = %d, want 3", n)
 	}
 	if time.Since(start) > 30*time.Second {
 		t.Error("retrying took far too long")
 	}
-	tl.FinishSuite("suite", gorp.Statuses.Failed, "id") // also gives up quietly
 }
 
 func TestSliceStringBounds(t *testing.T) {

@@ -194,15 +194,16 @@ func recordRequests(t *testing.T, suiteID string) func() []recordedRequest {
 
 	t.Setenv("TMPDIR", t.TempDir())
 	t.Setenv("RP_SESSION_ID", "fx")
-	oldClient, oldListener, oldSuite, oldState := globalClient, globalListener, globalSuiteID, agentState
+	oldListener, oldSuite, oldState := globalListener, globalSuiteID, agentState
 	tl := NewTestListener(NewReportingClient(srv.URL, "proj", "key", false), "launch-1", "L")
-	globalClient, globalListener, globalSuiteID = tl.client, tl, suiteID
+	globalListener, globalSuiteID = tl, suiteID
 	agentState = &AgentState{SessionID: "fx", LaunchID: "launch-1"}
 	t.Cleanup(func() {
-		globalClient, globalListener, globalSuiteID, agentState = oldClient, oldListener, oldSuite, oldState
+		globalListener, globalSuiteID, agentState = oldListener, oldSuite, oldState
 	})
 
 	return func() []recordedRequest {
+		flush(t, tl)
 		mu.Lock()
 		defer mu.Unlock()
 		return append([]recordedRequest(nil), reqs...)
@@ -275,7 +276,7 @@ func TestReportSuiteFixtureFailuresCreatesItemLogAndStatus(t *testing.T) {
 		t.Errorf("start time = %v", starts[0].StartTime)
 	}
 
-	if len(logs) != 2 || *logs[0].ItemUuid != "fx-1" || *logs[0].Level != "ERROR" ||
+	if len(logs) != 2 || *logs[0].ItemUuid != starts[0].Uuid || *logs[0].Level != "ERROR" ||
 		!logs[0].Time.Equal(at(25)) {
 		t.Fatalf("logs = %+v", logs)
 	}
@@ -292,7 +293,8 @@ func TestReportSuiteFixtureFailuresCreatesItemLogAndStatus(t *testing.T) {
 	if strings.Contains(*logs[1].Message, "not run") {
 		t.Errorf("an AfterSuite failure leaves no spec unrun: %q", *logs[1].Message)
 	}
-	if f := finishes["fx-1"]; f.Status == nil || *f.Status != "FAILED" || !f.EndTime.Equal(at(25)) {
+	if f := finishes[starts[0].Uuid]; f.Status == nil || *f.Status != "FAILED" ||
+		!f.EndTime.Equal(at(25)) {
 		t.Errorf("setup finish = %+v", f)
 	}
 

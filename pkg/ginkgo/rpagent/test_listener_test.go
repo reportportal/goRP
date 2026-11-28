@@ -3,15 +3,11 @@ package rpagent
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
@@ -46,15 +42,58 @@ func decodeLogRQs(t *testing.T, r *http.Request) []openapi.SaveLogRQ {
 	return []openapi.SaveLogRQ{one}
 }
 
-func newTestListener(t *testing.T, h http.HandlerFunc) *TestListener {
+func newTestListener(t *testing.T, h http.HandlerFunc, opts ...gorp.Option) *TestListener {
 	t.Helper()
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
-	return NewTestListener(
-		NewReportingClient(srv.URL, "proj", "secret-key", false),
+	tl := NewTestListener(
+		NewReportingClient(srv.URL, "proj", "secret-key", false, opts...),
 		"launch-1",
 		"My Launch",
 	)
+	t.Cleanup(func() { _ = tl.Close(context.Background()) })
+	return tl
+}
+
+// flush waits until the listener has sent what it queued: it reports in the background.
+func flush(t *testing.T, tl *TestListener) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_ = tl.Flush(ctx)
+}
+
+// aliases names the items a fake server is asked to start "<prefix>1", "<prefix>2", ... in the
+// order of their starts, the way the fakes numbered their own IDs before the client chose the
+// UUIDs. The caller guards it.
+type aliases struct {
+	prefix string
+	names  map[string]string
+}
+
+// add gives the UUID of a start the next name.
+func (a *aliases) add(uuid string) string {
+	if a.names == nil {
+		a.names = map[string]string{}
+	}
+	name := fmt.Sprintf("%s%d", a.prefix, len(a.names)+1)
+	a.names[uuid] = name
+	return name
+}
+
+// of returns the name of a UUID, or the ID itself for an item the fake did not start.
+func (a *aliases) of(id string) string {
+	if name, ok := a.names[id]; ok {
+		return name
+	}
+	return id
+}
+
+// echoID answers an item start the way ReportPortal does: with the UUID the client chose.
+func echoID(w http.ResponseWriter, r *http.Request) {
+	var rq struct{ UUID string }
+	_ = json.NewDecoder(r.Body).Decode(&rq)
+	writeJSON(w, `{"id":"`+rq.UUID+`"}`)
 }
 
 func TestStartTestSendsExpectedRequest(t *testing.T) {
@@ -63,7 +102,7 @@ func TestStartTestSendsExpectedRequest(t *testing.T) {
 	tl := newTestListener(t, func(w http.ResponseWriter, r *http.Request) {
 		gotPath, gotAuth = strings.TrimSuffix(r.URL.Path, "/"), r.Header.Get("Authorization")
 		_ = json.NewDecoder(r.Body).Decode(&got)
-		writeJSON(w, `{"id":"item-1"}`)
+		writeJSON(w, `{"id":"`+got.Uuid+`"}`)
 	})
 
 	prio := 0
@@ -75,9 +114,10 @@ func TestStartTestSendsExpectedRequest(t *testing.T) {
 		RefID:      "JIRA-1",
 		Identity:   ItemIdentity{TestCaseID: "pkg > adds", CodeRef: "a_test.go:10"},
 	})
+	flush(t, tl)
 
-	if id != "item-1" {
-		t.Fatalf("id = %q, want item-1", id)
+	if id == "" || id != got.Uuid {
+		t.Fatalf("id = %q, want the UUID of the request %q", id, got.Uuid)
 	}
 	if gotPath != "/api/v2/proj/item" {
 		t.Errorf("path = %q", gotPath)
@@ -112,19 +152,20 @@ func TestStartTestUnderParentUsesChildEndpoint(t *testing.T) {
 	var gotPath string
 	tl := newTestListener(t, func(w http.ResponseWriter, r *http.Request) {
 		gotPath = r.URL.Path
-		writeJSON(w, `{"id":"child-1"}`)
+		echoID(w, r)
 	})
 	if id := tl.Start(
 		StartItem{Name: "child", ParentID: "parent-1", Type: gorp.TestItemTypes.Step},
-	); id != "child-1" {
-		t.Fatalf("id = %q", id)
+	); id == "" {
+		t.Fatal("no id")
 	}
+	flush(t, tl)
 	if gotPath != "/api/v2/proj/item/parent-1" {
 		t.Errorf("path = %q", gotPath)
 	}
 }
 
-func TestStartTestRetriesServerErrorWithSameUUID(t *testing.T) {
+func TestWorkerRetriesServerErrorWithSameUUID(t *testing.T) {
 	var calls int32
 	var uuids []string
 	tl := newTestListener(t, func(w http.ResponseWriter, r *http.Request) {
@@ -135,28 +176,50 @@ func TestStartTestRetriesServerErrorWithSameUUID(t *testing.T) {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		writeJSON(w, `{"id":"item-2"}`)
-	})
+		writeJSON(w, `{"id":"`+rq.Uuid+`"}`)
+	}, workerRetry)
 
-	if id := tl.Start(StartItem{Name: "flaky", Type: gorp.TestItemTypes.Step}); id != "item-2" {
-		t.Fatalf("id = %q, want item-2", id)
+	ctx := context.Background()
+	id := tl.StartAndWait(ctx, StartItem{Name: "flaky", Type: gorp.TestItemTypes.Step})
+	if id == "" {
+		t.Fatal("the start was not retried")
 	}
-	if len(uuids) != 2 || uuids[0] != uuids[1] {
-		t.Errorf("retry must reuse the client UUID, got %v", uuids)
+	if len(uuids) != 2 || uuids[0] != uuids[1] || uuids[0] != id {
+		t.Errorf("retry must reuse the client UUID %s, got %v", id, uuids)
 	}
 }
 
-func TestStartTestDoesNotRetryClientError(t *testing.T) {
+func TestWorkerDoesNotRetryClientError(t *testing.T) {
 	var calls int32
 	tl := newTestListener(t, func(w http.ResponseWriter, _ *http.Request) {
 		atomic.AddInt32(&calls, 1)
 		w.WriteHeader(http.StatusBadRequest)
-	})
-	if id := tl.Start(StartItem{Name: "bad", Type: gorp.TestItemTypes.Step}); id != "" {
+	}, workerRetry)
+	ctx := context.Background()
+	if id := tl.StartAndWait(ctx, StartItem{Name: "bad", Type: gorp.TestItemTypes.Step}); id != "" {
 		t.Fatalf("id = %q, want empty", id)
 	}
 	if calls != 1 {
 		t.Errorf("calls = %d, want 1 (4xx must not be retried)", calls)
+	}
+}
+
+// A log batch is never sent again: ReportPortal has no key to drop a duplicate log by.
+func TestWorkerNeverSendsALogTwice(t *testing.T) {
+	var logRequests int32
+	tl := newTestListener(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/log") {
+			_ = decodeLogRQs(t, r)
+			atomic.AddInt32(&logRequests, 1)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		writeJSON(w, `{}`)
+	}, workerRetry)
+	tl.QueueLog("item", gorp.LogLevelInfo, "once", time.Time{})
+	flush(t, tl)
+	if n := atomic.LoadInt32(&logRequests); n != 1 {
+		t.Errorf("log requests = %d, want 1", n)
 	}
 }
 
@@ -179,10 +242,9 @@ func TestSendLogAndFinishTest(t *testing.T) {
 
 	logAt := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	endAt := logAt.Add(time.Second)
-	if err := tl.SendLog("item-1", gorp.LogLevelInfo, "hello", logAt); err != nil {
-		t.Fatal(err)
-	}
+	tl.QueueLog("item-1", gorp.LogLevelInfo, "hello", logAt)
 	tl.FinishTest("t", gorp.Statuses.Failed, "item-1", endAt)
+	flush(t, tl)
 
 	if !logBody.Time.Equal(logAt) {
 		t.Errorf("log time = %v, want the emit time %v", logBody.Time, logAt)
@@ -225,7 +287,7 @@ func TestStartIdentityIsIndependentOfParentAndRun(t *testing.T) {
 		var rq openapi.StartTestItemRQ
 		_ = json.NewDecoder(r.Body).Decode(&rq)
 		bodies = append(bodies, rq)
-		writeJSON(w, `{"id":"x"}`)
+		writeJSON(w, `{"id":"`+rq.Uuid+`"}`)
 	})
 	identity := ItemIdentity{TestCaseID: "pkg > Calc > adds", CodeRef: "calc_test.go:14"}
 
@@ -246,6 +308,7 @@ func TestStartIdentityIsIndependentOfParentAndRun(t *testing.T) {
 			Identity: identity,
 		},
 	)
+	flush(t, tl)
 
 	if len(bodies) != 2 {
 		t.Fatalf("got %d requests", len(bodies))
@@ -269,6 +332,7 @@ func TestStartWithoutIdentityOmitsIdentityFields(t *testing.T) {
 		writeJSON(w, `{"id":"x"}`)
 	})
 	tl.Start(StartItem{Name: "n", Type: gorp.TestItemTypes.Step, NoStats: true})
+	flush(t, tl)
 	if got.TestCaseId != nil || got.UniqueId != nil || got.CodeRef != nil {
 		t.Errorf("identity fields must be omitted: %+v", got)
 	}
@@ -292,7 +356,8 @@ func TestZeroTimesMeanNow(t *testing.T) {
 	})
 	before := time.Now().Add(-time.Second)
 	tl.Start(StartItem{Name: "n", Type: gorp.TestItemTypes.Step})
-	_ = tl.SendLog("x", gorp.LogLevelInfo, "m", time.Time{})
+	tl.QueueLog("x", gorp.LogLevelInfo, "m", time.Time{})
+	flush(t, tl)
 	if start.StartTime.Before(before) || logBody.Time.Before(before) {
 		t.Errorf("zero times must default to now: start=%v log=%v", start.StartTime, logBody.Time)
 	}
@@ -306,46 +371,9 @@ func TestStartUsesGivenStartTime(t *testing.T) {
 	})
 	at := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	tl.Start(StartItem{Name: "n", Type: gorp.TestItemTypes.Step, StartTime: at})
+	flush(t, tl)
 	if !got.StartTime.Equal(at) {
 		t.Errorf("start time = %v, want %v", got.StartTime, at)
-	}
-}
-
-type timeoutErr struct{}
-
-func (timeoutErr) Error() string   { return "i/o timeout" }
-func (timeoutErr) Timeout() bool   { return true }
-func (timeoutErr) Temporary() bool { return false }
-
-func TestIsRetriableError(t *testing.T) {
-	tests := []struct {
-		name string
-		err  error
-		want bool
-	}{
-		{"nil", nil, false},
-		{"500", &gorp.HTTPError{StatusCode: 500}, true},
-		{"429", &gorp.HTTPError{StatusCode: 429}, true},
-		{"404", &gorp.HTTPError{StatusCode: 404}, false},
-		{"400", &gorp.HTTPError{StatusCode: 400}, false},
-		{"wrapped 503", fmt.Errorf("x: %w", &gorp.HTTPError{StatusCode: 503}), true},
-		{"EOF", io.EOF, true},
-		{"unexpected EOF", fmt.Errorf("read: %w", io.ErrUnexpectedEOF), true},
-		{"refused", &net.OpError{Op: "dial", Err: syscall.ECONNREFUSED}, true},
-		{"reset", fmt.Errorf("x: %w", syscall.ECONNRESET), true},
-		{"dns", &net.DNSError{Err: "no such host", Name: "rp"}, true},
-		{"net timeout", timeoutErr{}, true},
-		{"deadline", context.DeadlineExceeded, true},
-		{"canceled", context.Canceled, false},
-		// Only typed errors count: a message that merely contains "timeout" must not.
-		{"plain text", errors.New("timeout while thinking"), false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := isRetriableError(tt.err); got != tt.want {
-				t.Errorf("isRetriableError(%v) = %v, want %v", tt.err, got, tt.want)
-			}
-		})
 	}
 }
 
@@ -356,33 +384,8 @@ func TestStartRetryOfSendsRetryFlags(t *testing.T) {
 		writeJSON(w, `{"id":"x"}`)
 	})
 	tl.Start(StartItem{Name: "s", Type: gorp.TestItemTypes.Step, RetryOf: "prev-id"})
+	flush(t, tl)
 	if got["retry"] != true || got["retryOf"] != "prev-id" {
 		t.Errorf("retry fields = %v / %v, want true / prev-id", got["retry"], got["retryOf"])
-	}
-}
-
-func TestFlushLogsBatchesAndSplitsBySize(t *testing.T) {
-	var requests, total int
-	ids := map[string]bool{}
-	tl := newTestListener(t, func(w http.ResponseWriter, r *http.Request) {
-		requests++
-		for _, l := range decodeLogRQs(t, r) {
-			total++
-			ids[*l.Uuid] = true
-		}
-		writeJSON(w, `{}`)
-	})
-	for i := 0; i < maxBatchLogs+5; i++ {
-		tl.QueueLog("item", "INFO", "m", time.Time{})
-	}
-	if err := tl.FlushLogs(); err != nil {
-		t.Fatal(err)
-	}
-	if requests != 2 || total != maxBatchLogs+5 || len(ids) != total {
-		t.Errorf("requests=%d logs=%d unique=%d, want 2 requests, %d unique logs",
-			requests, total, len(ids), maxBatchLogs+5)
-	}
-	if err := tl.FlushLogs(); err != nil || requests != 2 {
-		t.Errorf("flushing an empty queue must send nothing (requests=%d, err=%v)", requests, err)
 	}
 }

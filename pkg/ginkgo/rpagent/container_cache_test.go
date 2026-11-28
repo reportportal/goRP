@@ -196,10 +196,10 @@ func recordingRP(t *testing.T) (*TestListener, func() []startedItem) {
 	t.Helper()
 	var mu sync.Mutex
 	var started []startedItem
-	var n atomic.Int32
+	ids := aliases{prefix: "id-"}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/item") {
-			var rq struct{ Name string }
+			var rq struct{ Name, UUID string }
 			_ = json.NewDecoder(r.Body).Decode(&rq)
 			parent := ""
 			if rest := strings.TrimPrefix(
@@ -212,9 +212,10 @@ func recordingRP(t *testing.T) (*TestListener, func() []startedItem) {
 				parent = strings.Trim(rest, "/")
 			}
 			mu.Lock()
-			started = append(started, startedItem{rq.Name, parent})
+			started = append(started, startedItem{rq.Name, ids.of(parent)})
+			ids.add(rq.UUID)
 			mu.Unlock()
-			writeJSON(w, fmt.Sprintf(`{"id":"id-%d"}`, n.Add(1)))
+			writeJSON(w, `{"id":"`+rq.UUID+`"}`)
 			return
 		}
 		writeJSON(w, `{}`)
@@ -222,6 +223,7 @@ func recordingRP(t *testing.T) (*TestListener, func() []startedItem) {
 	t.Cleanup(srv.Close)
 	tl := NewTestListener(NewReportingClient(srv.URL, "proj", "k", false), "launch-1", "L")
 	return tl, func() []startedItem {
+		flush(t, tl)
 		mu.Lock()
 		defer mu.Unlock()
 		return append([]startedItem(nil), started...)
@@ -247,7 +249,6 @@ func TestHierarchyNestsContainersThenSpec(t *testing.T) {
 	ccm := &ContainerCacheManager{sessionID: "h1"}
 
 	ids := ProcessSpecWithHierarchyAndReturnIDs(
-		nil,
 		tl,
 		specIn([]string{"Calc", "Add"}, "adds"),
 		"suite-1",
@@ -260,8 +261,9 @@ func TestHierarchyNestsContainersThenSpec(t *testing.T) {
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("started %v, want %v", got, want)
 	}
-	if ids.StepID != "id-3" || len(ids.ContainerIDs) != 2 ||
-		ids.ContainerIDs[0] != "id-1" || ids.ContainerIDs[1] != "id-2" {
+	if ids.StepID == "" || len(ids.ContainerIDs) != 2 ||
+		ids.ContainerIDs[0] == ids.ContainerIDs[1] ||
+		ids.Template.ParentID != ids.ContainerIDs[1] {
 		t.Fatalf("unexpected IDs: %+v", ids)
 	}
 	if ids.Identity.TestCaseID == "" || ids.StartTime.IsZero() {
@@ -275,7 +277,6 @@ func TestHierarchySharesContainersBetweenSpecs(t *testing.T) {
 	ccm := &ContainerCacheManager{sessionID: "h2"}
 
 	a := ProcessSpecWithHierarchyAndReturnIDs(
-		nil,
 		tl,
 		specIn([]string{"Calc"}, "adds"),
 		"suite-1",
@@ -283,7 +284,6 @@ func TestHierarchySharesContainersBetweenSpecs(t *testing.T) {
 		nil,
 	)
 	b := ProcessSpecWithHierarchyAndReturnIDs(
-		nil,
 		tl,
 		specIn([]string{"Calc"}, "subtracts"),
 		"suite-1",
@@ -291,7 +291,6 @@ func TestHierarchySharesContainersBetweenSpecs(t *testing.T) {
 		nil,
 	)
 	c := ProcessSpecWithHierarchyAndReturnIDs(
-		nil,
 		tl,
 		specIn([]string{"Other"}, "adds"),
 		"suite-1",
@@ -326,7 +325,6 @@ func TestHierarchyWithoutContainersAttachesToSuite(t *testing.T) {
 	ccm := &ContainerCacheManager{sessionID: "h3"}
 
 	ProcessSpecWithHierarchyAndReturnIDs(
-		nil,
 		tl,
 		specIn(nil, "top-level spec"),
 		"suite-1",
@@ -350,7 +348,6 @@ func TestHierarchySurvivesContainerStartFailure(t *testing.T) {
 	ccm := &ContainerCacheManager{sessionID: "h4"}
 
 	ids := ProcessSpecWithHierarchyAndReturnIDs(
-		nil,
 		tl,
 		specIn([]string{"Calc"}, "adds"),
 		"suite-1",
@@ -358,7 +355,8 @@ func TestHierarchySurvivesContainerStartFailure(t *testing.T) {
 		nil,
 	)
 
-	if ids.StepID != "" {
-		t.Fatalf("StepID = %q, want empty when the server rejects every start", ids.StepID)
+	// The container could not be created: the spec is reported under the suite instead.
+	if len(ids.ContainerIDs) != 1 || ids.ContainerIDs[0] != "suite-1" {
+		t.Fatalf("ContainerIDs = %v, want the suite in place of the container", ids.ContainerIDs)
 	}
 }

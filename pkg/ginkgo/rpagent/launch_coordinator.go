@@ -196,55 +196,45 @@ func (lc *LaunchCoordinator) GetAggregatedStatus() (*ExecutionStats, error) {
 	return result, nil
 }
 
-// FinalizeLaunch reads aggregated results and closes the launch on ReportPortal.
-// forceFailed marks the launch as FAILED regardless of test results (e.g. suite construction failure).
-func FinalizeLaunch(ctx context.Context, forceFailed bool) error {
+// FinalizeLaunch reads aggregated results and finishes the launch through the wrapper's session:
+// what is queued is sent first. forceFailed marks the launch as FAILED regardless of test results
+// (e.g. suite construction failure). The error matches gorp.ErrLaunchNotFinished when the launch
+// was not finished; errors of other requests were logged by the session already.
+func FinalizeLaunch(ctx context.Context, launch *gorp.Launch, forceFailed bool) error {
 	sessionID := os.Getenv("RP_SESSION_ID")
 	if sessionID == "" {
-		return fmt.Errorf("RP_SESSION_ID is not set")
+		return fmt.Errorf("%w: RP_SESSION_ID is not set", gorp.ErrLaunchNotFinished)
 	}
 
 	lc, err := NewLaunchCoordinator(sessionID)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", gorp.ErrLaunchNotFinished, err)
 	}
-	state, err := lc.LoadAgentState()
-	if err != nil {
-		return fmt.Errorf("could not load agent state: %w", err)
-	}
-	if state.LaunchID == "" {
-		return fmt.Errorf("no launch ID in agent state")
-	}
-
 	aggregated, err := lc.GetAggregatedStatus()
 	if err != nil {
-		return fmt.Errorf("failed to get aggregated status: %w", err)
+		return fmt.Errorf("%w: failed to get aggregated status: %w", gorp.ErrLaunchNotFinished, err)
 	}
-
-	// API key is not in the state file; read from config.
-	config, err := LoadRPConfig()
-	if err != nil {
-		return fmt.Errorf("could not load reportportal.properties for API key: %w", err)
-	}
-
-	client := NewReportingClient(state.Endpoint, state.Project, config.APIKey, config.Debug)
 
 	overallStatus := gorp.Statuses.Passed
 	if aggregated.OverallStatus.Failed > 0 || forceFailed {
 		overallStatus = gorp.Statuses.Failed
 	}
 
-	rs, err := client.FinishLaunch(ctx, state.LaunchID, &openapi.FinishExecutionRQ{
+	rs, err := launch.Finish(ctx, &openapi.FinishExecutionRQ{
 		EndTime: time.Now(),
 		Status:  statusPtr(overallStatus),
 	})
-	if err != nil {
+	if errors.Is(err, gorp.ErrLaunchNotFinished) {
+		if errors.Is(err, gorp.ErrBreakerOpen) {
+			// the causes were logged when they happened
+			return fmt.Errorf("%w: %w", gorp.ErrLaunchNotFinished, gorp.ErrBreakerOpen)
+		}
 		return fmt.Errorf("failed to finish launch: %w", err)
 	}
 
 	fmt.Printf(
 		"\nSUCCESS: launch %s finalized (%d total tests)\n",
-		state.LaunchID,
+		launch.UUID(),
 		aggregated.OverallStatus.Total,
 	)
 

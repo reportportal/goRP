@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/reportportal/goRP/v5/pkg/gorp"
 	"github.com/reportportal/goRP/v5/pkg/openapi"
 )
 
@@ -68,28 +67,6 @@ func TestLoadAgentState(t *testing.T) {
 	}
 }
 
-func TestFinishSuiteAndLaunchLog(t *testing.T) {
-	var mu sync.Mutex
-	var requests []string
-	tl := newTestListener(t, func(w http.ResponseWriter, r *http.Request) {
-		var b map[string]any
-		_ = json.NewDecoder(r.Body).Decode(&b)
-		mu.Lock()
-		requests = append(requests, fmt.Sprintf("%s %s %v", r.Method, r.URL.Path, b["status"]))
-		mu.Unlock()
-		writeJSON(w, `{}`)
-	})
-	tl.FinishSuite("s", gorp.Statuses.Failed, "")    // no ID: nothing is sent
-	tl.FinishSuite("s", gorp.Statuses.Failed, "sid") // sent
-	if err := tl.SendLaunchLog("INFO", "hello"); err != nil {
-		t.Fatal(err)
-	}
-	if len(requests) != 2 || !strings.HasSuffix(requests[0], "/item/sid FAILED") ||
-		!strings.Contains(requests[1], "/log") {
-		t.Errorf("requests = %q", requests)
-	}
-}
-
 func TestFinishOpenHierarchiesMarksLeftoversInterrupted(t *testing.T) {
 	var mu sync.Mutex
 	statuses := map[string]string{}
@@ -109,7 +86,10 @@ func TestFinishOpenHierarchiesMarksLeftoversInterrupted(t *testing.T) {
 		StepID: "spec", ChildStepIDs: []string{"by"}, ChildStepNames: []string{"by step"},
 	})
 	finishOpenHierarchies()
+	flush(t, tl)
 
+	mu.Lock()
+	defer mu.Unlock()
 	if statuses["spec"] != "INTERRUPTED" || statuses["by"] != "INTERRUPTED" {
 		t.Errorf("statuses = %v, want both INTERRUPTED", statuses)
 	}

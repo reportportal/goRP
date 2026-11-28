@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,7 +12,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
-	"syscall"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -133,6 +132,18 @@ func TestDetectTypo(t *testing.T) {
 	}
 }
 
+// attachedLaunch is a session of the wrapper reporting into launch-1 of the server at url.
+func attachedLaunch(t *testing.T, url string) (*gorp.Session, *gorp.Launch) {
+	t.Helper()
+	s := newReportingSession(rpagent.NewReportingClient(url, "proj", "key", false))
+	launch, err := s.AttachLaunch("launch-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close(context.Background()) })
+	return s, launch
+}
+
 func TestFinishContainers(t *testing.T) {
 	type finish struct {
 		id     string
@@ -160,17 +171,19 @@ func TestFinishContainers(t *testing.T) {
 		_, _ = w.Write([]byte(`{}`))
 	}))
 	t.Cleanup(srv.Close)
-	client := rpagent.NewReportingClient(srv.URL, "proj", "key", false)
+	s, launch := attachedLaunch(t, srv.URL)
 
 	end := time.Date(2026, 1, 1, 12, 0, 5, 0, time.UTC)
-	err := finishContainers(context.Background(), client, "launch-1", []rpagent.ContainerResult{
+	finishContainers(launch, []rpagent.ContainerResult{
 		{ID: "inner", Depth: 2, Status: gorp.Statuses.Failed, End: end},
 		{ID: "outer", Depth: 1, Status: gorp.Statuses.Failed, End: end.Add(time.Second)},
 		{ID: "no-time", Depth: 1, Status: gorp.Statuses.Skipped},
-	}, &failureStreak{})
-	if err != nil {
+	})
+	if err := s.Close(context.Background()); err != nil {
 		t.Fatalf("finishContainers: %v", err)
 	}
+	mu.Lock()
+	defer mu.Unlock()
 
 	if len(finishes) != 3 {
 		t.Fatalf("got %d finish calls: %+v", len(finishes), finishes)
@@ -196,26 +209,20 @@ func TestFinishContainers(t *testing.T) {
 
 func TestFinishContainersWithNothingToFinish(t *testing.T) {
 	// Must not panic or call out when there are no containers (top-level specs only).
-	client := rpagent.NewReportingClient("http://127.0.0.1:1", "p", "k", false)
-	if err := finishContainers(
-		context.Background(),
-		client,
-		"l",
-		nil,
-		&failureStreak{},
-	); err != nil {
-		t.Errorf("nothing to finish must not fail: %v", err)
-	}
+	_, launch := attachedLaunch(t, "http://127.0.0.1:1")
+	finishContainers(launch, nil)
 }
 
+// Finish requests that keep failing mean the server is gone: the session stops sending after
+// three in a row, instead of waiting out every remaining container.
 func TestFinishContainersGivesUpAfterConsecutiveFailures(t *testing.T) {
-	var requests int
+	var requests atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requests++
+		requests.Add(1)
 		w.WriteHeader(http.StatusBadGateway)
 	}))
 	t.Cleanup(srv.Close)
-	client := rpagent.NewReportingClient(srv.URL, "proj", "key", false)
+	s, launch := attachedLaunch(t, srv.URL)
 
 	var containers []rpagent.ContainerResult
 	for i := 0; i < 20; i++ {
@@ -224,50 +231,13 @@ func TestFinishContainersGivesUpAfterConsecutiveFailures(t *testing.T) {
 			rpagent.ContainerResult{ID: fmt.Sprintf("c%d", i), Status: gorp.Statuses.Passed},
 		)
 	}
-	err := finishContainers(context.Background(), client, "l", containers, &failureStreak{})
-	if !errors.Is(err, errReportPortalNotResponding) {
-		t.Fatalf("error = %v, want errReportPortalNotResponding", err)
+	finishContainers(launch, containers)
+	err := s.Close(context.Background())
+	if !errors.Is(err, gorp.ErrBreakerOpen) {
+		t.Fatalf("error = %v, want gorp.ErrBreakerOpen", err)
 	}
-	if requests != maxConsecutiveFinishFailures {
-		t.Errorf("sent %d requests for 20 containers, want it to stop after %d failures",
-			requests, maxConsecutiveFinishFailures)
-	}
-}
-
-func TestFinishContainersStopsWhenCancelled(t *testing.T) {
-	var requests int
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requests++
-		_, _ = w.Write([]byte(`{}`))
-	}))
-	t.Cleanup(srv.Close)
-	client := rpagent.NewReportingClient(srv.URL, "proj", "key", false)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	err := finishContainers(ctx, client, "l",
-		[]rpagent.ContainerResult{{ID: "a", Status: gorp.Statuses.Passed}}, &failureStreak{})
-	if !errors.Is(err, context.Canceled) || requests != 0 {
-		t.Errorf("err = %v, requests = %d, want context.Canceled and no request", err, requests)
-	}
-}
-
-func TestFailureStreakResetsOnSuccess(t *testing.T) {
-	s := &failureStreak{}
-	boom := errors.New("boom")
-	for i := 0; i < maxConsecutiveFinishFailures-1; i++ {
-		if err := s.note(boom); err != nil {
-			t.Fatalf("gave up after %d failures", i+1)
-		}
-	}
-	_ = s.note(nil) // a success starts the count again
-	for i := 0; i < maxConsecutiveFinishFailures-1; i++ {
-		if err := s.note(boom); err != nil {
-			t.Fatalf("a success must reset the streak, gave up after %d more", i+1)
-		}
-	}
-	if err := s.note(boom); !errors.Is(err, errReportPortalNotResponding) {
-		t.Errorf("err = %v, want errReportPortalNotResponding", err)
+	if n := requests.Load(); n != 3 {
+		t.Errorf("sent %d requests for 20 containers, want it to stop after 3 failures", n)
 	}
 }
 
@@ -496,86 +466,14 @@ func TestCleanupRemovesExactlyOneSessionsFiles(t *testing.T) {
 	}
 }
 
-func TestFailureStreakCountsOnlyServerTroubleNotRejections(t *testing.T) {
-	http := func(code int) error { return &gorp.HTTPError{StatusCode: code} }
-	refused := &net.OpError{Op: "dial", Err: syscall.ECONNREFUSED}
-	tests := []struct {
-		name     string
-		errs     []error
-		wantStop bool
-	}{
-		{"three 500s in a row", []error{http(500), http(500), http(500)}, true},
-		{"three 503s in a row", []error{http(503), http(503), http(503)}, true},
-		{"three refused connections", []error{refused, refused, refused}, true},
-		{
-			"a wrapped 502 counts",
-			[]error{fmt.Errorf("x: %w", http(502)), http(502), http(502)},
-			true,
-		},
-		{"mixed server trouble", []error{http(500), refused, http(504)}, true},
-		{
-			"ten rejected items never add up",
-			[]error{
-				http(
-					400,
-				),
-				http(404),
-				http(409),
-				http(400),
-				http(404),
-				http(409),
-				http(400),
-				http(404),
-				http(409),
-				http(400),
-			},
-			false,
-		},
-		{
-			"rate limiting is a server answer too",
-			[]error{http(429), http(429), http(429), http(429)},
-			false,
-		},
-		{
-			"a wrapped 404 does not count",
-			[]error{fmt.Errorf("x: %w", http(404)), http(404), http(404), http(404)},
-			false,
-		},
-		{
-			"an answer in between ends the streak",
-			[]error{http(500), http(500), http(404), http(500), http(500)},
-			false,
-		},
-		{
-			"a success in between ends the streak",
-			[]error{http(500), http(500), nil, http(500), http(500)},
-			false,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			s := &failureStreak{}
-			stopped := false
-			for _, err := range tt.errs {
-				if gerr := s.note(err); errors.Is(gerr, errReportPortalNotResponding) {
-					stopped = true
-				}
-			}
-			if stopped != tt.wantStop {
-				t.Errorf("gave up = %v, want %v", stopped, tt.wantStop)
-			}
-		})
-	}
-}
-
 func TestFinishContainersKeepsGoingWhenItemsAreRejected(t *testing.T) {
-	var requests int
+	var requests atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requests++
+		requests.Add(1)
 		w.WriteHeader(http.StatusNotFound) // the item does not exist: a rejection, not an outage
 	}))
 	t.Cleanup(srv.Close)
-	client := rpagent.NewReportingClient(srv.URL, "proj", "key", false)
+	s, launch := attachedLaunch(t, srv.URL)
 
 	var containers []rpagent.ContainerResult
 	for i := 0; i < 12; i++ {
@@ -584,19 +482,14 @@ func TestFinishContainersKeepsGoingWhenItemsAreRejected(t *testing.T) {
 			rpagent.ContainerResult{ID: fmt.Sprintf("c%d", i), Status: gorp.Statuses.Passed},
 		)
 	}
-	if err := finishContainers(
-		context.Background(),
-		client,
-		"l",
-		containers,
-		&failureStreak{},
-	); err != nil {
+	finishContainers(launch, containers)
+	if err := s.Close(context.Background()); errors.Is(err, gorp.ErrBreakerOpen) {
 		t.Errorf("rejected items must not stop finalization: %v", err)
 	}
-	if requests != len(containers) {
+	if n := int(requests.Load()); n != len(containers) {
 		t.Errorf(
 			"sent %d requests, want one for each of the %d containers",
-			requests,
+			n,
 			len(containers),
 		)
 	}

@@ -310,20 +310,22 @@ A failure that happened after a spec's main failure (a cleanup node that failed 
 
 ### Network Resilience (Retries)
 
-While specs run, the agent's calls to ReportPortal (start/finish test item, logs, attachments) are retried up to **3 attempts** with exponential backoff and jitter (200 ms base). The `ginkgo-rp` wrapper's own calls (creating the launch and suites, finishing suites and the launch) are single attempts.
+The agent and the wrapper report through a `gorp.Session` (goRP's reporting layer): each process sends its item starts, finishes and logs in the order they were made, in the background, and a test process waits at the end of every spec (up to 30 s) until that spec is sent, because in a parallel run only process 1 gets to Ginkgo's `ReportAfterSuite`.
+
+While specs run, a test process repeats a start or finish of a test item that failed for a reason that may pass, up to **3 attempts** with exponential backoff and jitter (200 ms base). The `ginkgo-rp` wrapper's own calls (creating the launch and suites, finishing containers, suites and the launch) are single attempts.
 
 | Failure | Retried? |
 |---------|----------|
-| Network errors (connection refused/reset, timeout, EOF, DNS; detected by error type, not message text) | Yes |
-| HTTP 5xx | Yes |
+| Network errors (connection refused/reset, timeout, EOF, DNS) | Yes |
+| HTTP 5xx (except 501) | Yes |
 | HTTP 429 | Yes |
 | Other HTTP 4xx (e.g. 400, 401, 404) | No, fails immediately |
 
-Each item start request carries one client-generated UUID that is reused across attempts. If the server created the item but the response was lost, the retry is deduplicated by ReportPortal instead of creating a duplicate item.
+Each item start request carries one client-generated UUID that is reused across attempts. If the server created the item but the response was lost, the retry is deduplicated by ReportPortal instead of creating a duplicate item. Logs and attachments are never sent twice: ReportPortal has no key to drop a duplicate log by.
 
-If every attempt fails, the agent logs a warning and the test run continues; a ReportPortal outage during a run does not fail your specs.
+If a request still fails, the agent logs a warning and the test run continues; a ReportPortal outage during a run does not fail your specs. When three requests in a row get no answer or an HTTP 5xx, the process stops reporting for the rest of the run instead of waiting for every request. If the start of an item fails, its logs and the items under it are not sent.
 
-The logs of one spec (`Log()` calls, `GinkgoWriter` and stdout output, the failure message) are sent together in batch requests of at most 200 logs or 2 MB, before the spec's items are finished. Attachments are uploaded one file at a time.
+Logs (`Log()` calls, `GinkgoWriter` and stdout output, the failure message) and attachments are sent in batch requests of at most 10 logs, attachments included, at the latest 5 seconds after they were made.
 
 ## Examples and Sanity Check
 

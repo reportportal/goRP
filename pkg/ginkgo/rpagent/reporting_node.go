@@ -1,6 +1,8 @@
 package rpagent
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -20,7 +22,6 @@ import (
 
 // Global state for a single Ginkgo worker process.
 var (
-	globalClient   *gorp.ReportingClient
 	globalListener *TestListener
 	globalLaunchID string
 	globalSuiteID  string
@@ -100,14 +101,14 @@ func init() {
 		log.Printf("WARNING: could not initialize rp-agent.log: %v", initErr)
 	}
 
-	globalClient = NewReportingClient(
+	client := NewReportingClient(
 		agentState.Endpoint,
 		agentState.Project,
 		config.APIKey,
 		config.Debug,
+		workerRetry,
 	)
-
-	globalListener = NewTestListener(globalClient, globalLaunchID, agentState.LaunchName)
+	globalListener = NewTestListener(client, globalLaunchID, agentState.LaunchName)
 
 	// Resolve symlinks so the key always matches what the wrapper stored.
 	wd, err := os.Getwd()
@@ -201,6 +202,10 @@ func init() {
 		}
 
 		appendSpecStatus(status)
+
+		// Wait until the spec is reported: in a parallel run only process 1 gets to
+		// ReportAfterSuite, the other processes exit right after their last spec.
+		flushReports(globalListener.Flush)
 	})
 
 	ginkgo.ReportAfterSuite("ReportPortal Final Flush", func(report types.Report) {
@@ -210,6 +215,7 @@ func init() {
 		pid := os.Getpid()
 		reportSuiteFixtureFailures(report)
 		finishOpenHierarchies()
+		flushReports(globalListener.Close)
 		CleanupAttachments()
 		if agentState != nil {
 			flagPath := filepath.Join(
@@ -259,6 +265,26 @@ func setupExitHandlers() {
 			// Do NOT call os.Exit here. Let Ginkgo handle the interrupt.
 		}()
 	})
+}
+
+// workerRetry repeats a start or finish of a worker that failed for a reason that may pass (no
+// answer, a 5xx, 429), as the agent did before it reported through a session. Logs are never
+// repeated: ReportPortal would store them twice.
+var workerRetry = gorp.WithRetry(gorp.RetryPolicy{MaxRetries: 2, MinWait: 200 * time.Millisecond})
+
+// reportFlushTimeout bounds how long a hook waits for what was reported. After a Flush the session
+// keeps sending; it stops for good once ReportPortal stops answering.
+const reportFlushTimeout = 30 * time.Second
+
+// flushReports waits, bounded by reportFlushTimeout, for what the listener has queued (Flush), or
+// sends it and stops the listener (Close). Its errors were logged already when they happened;
+// only running out of time is logged here.
+func flushReports(flush func(context.Context) error) {
+	ctx, cancel := context.WithTimeout(context.Background(), reportFlushTimeout)
+	defer cancel()
+	if err := flush(ctx); errors.Is(err, context.DeadlineExceeded) {
+		log.Printf("WARNING: ReportPortal did not take the reports within %s", reportFlushTimeout)
+	}
 }
 
 // ConfigFileEnv names the environment variable through which the wrapper tells workers
@@ -323,7 +349,7 @@ func startSpecHierarchy(
 	priority *int, // nil when the spec has no priority label: no attribute is sent
 	refID string,
 ) SpecHierarchyIDs {
-	if globalClient == nil || globalLaunchID == "" || globalSuiteID == "" || coordinator == nil {
+	if globalListener == nil || globalLaunchID == "" || globalSuiteID == "" || coordinator == nil {
 		log.Printf("CRITICAL: global agent state not initialized")
 		return SpecHierarchyIDs{}
 	}
@@ -332,7 +358,6 @@ func startSpecHierarchy(
 	gs.Priority = priority
 	gs.TestReferenceId = refID
 	return ProcessSpecWithHierarchyAndReturnIDs(
-		globalClient,
 		globalListener,
 		gs,
 		globalSuiteID,
@@ -352,7 +377,7 @@ type byStep struct {
 }
 
 func finishSpecHierarchy(spec types.SpecReport) SpecHierarchyIDs {
-	if globalClient == nil || globalListener == nil {
+	if globalListener == nil {
 		return SpecHierarchyIDs{}
 	}
 	val, ok := activeHierarchies.LoadAndDelete(spec.FullText())
@@ -579,11 +604,6 @@ func finishHierarchy(
 			failureWin.clamp(af.Failure.TimelineLocation.Time),
 		)
 	}
-	// Every log of this spec goes out in one batch, before its items are finished.
-	if err := globalListener.FlushLogs(); err != nil {
-		log.Printf("WARNING: failed to send logs for %s: %v", spec.LeafNodeText, err)
-	}
-
 	for i, childID := range ids.ChildStepIDs {
 		if childID == "" {
 			continue
@@ -667,7 +687,7 @@ func processAttachmentsWithByRouting(
 				continue
 			}
 			if target != "" {
-				_ = globalListener.SendAttachmentLog(
+				globalListener.SendAttachmentLog(
 					target,
 					gorp.LogLevelInfo,
 					message,

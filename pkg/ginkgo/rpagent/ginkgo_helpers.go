@@ -1,6 +1,7 @@
 package rpagent
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"strings"
@@ -42,7 +43,6 @@ type SpecEvent struct {
 // ProcessSpecWithHierarchyAndReturnIDs creates the Describe→Context→It hierarchy in ReportPortal
 // without finishing any items. Items are finished later in ReportAfterEach.
 func ProcessSpecWithHierarchyAndReturnIDs(
-	client *gorp.ReportingClient,
 	listener *TestListener,
 	spec GinkgoSpecReport,
 	topSuiteID string,
@@ -60,7 +60,11 @@ func ProcessSpecWithHierarchyAndReturnIDs(
 		// reported identity is run-independent.
 		identity := ib.container(spec.ContainerHierarchyTexts, spec.ContainerHierarchyLocs, i)
 		id, err := ccm.GetOrCreate(fmt.Sprintf("%s:%s", currentParent, container), func() string {
-			return listener.Start(StartItem{
+			// Other workers report under this container as soon as its ID is in the cache, so
+			// the ID is published only once ReportPortal has answered the start.
+			ctx, cancel := context.WithTimeout(context.Background(), httpTimeout)
+			defer cancel()
+			return listener.StartAndWait(ctx, StartItem{
 				Name:     container,
 				ParentID: currentParent,
 				Type:     gorp.TestItemTypes.Test,

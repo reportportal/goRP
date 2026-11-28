@@ -3,6 +3,8 @@ package rpagent
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"io/fs"
 	"net/http"
 	"os"
@@ -10,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/reportportal/goRP/v5/pkg/gorp"
 )
 
 func TestParseAttachmentPayloadRoundTripWithHashInPath(t *testing.T) {
@@ -92,16 +96,8 @@ func TestSendAttachmentLogUploadsFileAndRemovesTempCopy(t *testing.T) {
 	if err := os.WriteFile(path, []byte("\x89PNG\r\n\x1a\nxxxx"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := tl.SendAttachmentLog(
-		"item",
-		"INFO",
-		"shot",
-		path,
-		"shot.png",
-		time.Time{},
-	); err != nil {
-		t.Fatal(err)
-	}
+	tl.SendAttachmentLog("item", "INFO", "shot", path, "shot.png", time.Time{})
+	flush(t, tl)
 	if !strings.HasPrefix(contentType, "multipart/") || body.String() != "shot.png" {
 		t.Errorf(
 			"content-type=%q files=%q, want a multipart upload of shot.png",
@@ -110,7 +106,54 @@ func TestSendAttachmentLogUploadsFileAndRemovesTempCopy(t *testing.T) {
 		)
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
-		t.Error("the temp copy must be removed after a successful upload")
+		t.Error("the temp copy must be removed once it was sent")
+	}
+}
+
+// An attachment whose log is never sent (here: ReportPortal stopped answering) must not keep its
+// file open: a run with many attachments would run out of file descriptors.
+func TestSendAttachmentLogOpensTheFileOnlyToSendIt(t *testing.T) {
+	tl := newTestListener(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/log") {
+			_ = decodeLogRQs(t, r)
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})
+	for i := 0; i < 3; i++ { // three failures in a row open the breaker
+		tl.Start(StartItem{Name: "down", Type: gorp.TestItemTypes.Step})
+	}
+	flush(t, tl)
+
+	dir := t.TempDir()
+	var paths []string
+	for i := 0; i < 5; i++ {
+		path := filepath.Join(dir, fmt.Sprintf("shot-%d.txt", i))
+		if err := os.WriteFile(path, []byte("data"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		paths = append(paths, path)
+		tl.SendAttachmentLog("item", "INFO", "shot", path, "shot.txt", time.Time{})
+	}
+	flush(t, tl)
+	for _, path := range paths {
+		if _, err := os.Stat(path); err != nil {
+			t.Errorf("%s was read although its log was dropped: %v", path, err)
+		}
+	}
+
+	staged := &stagedFile{path: paths[0]}
+	if staged.file != nil {
+		t.Fatal("a staged file must not be open before it is read")
+	}
+	data, err := io.ReadAll(staged)
+	if err != nil || string(data) != "data" || staged.file != nil {
+		t.Errorf("read %q, %v; open after the end: %v", data, err, staged.file != nil)
+	}
+	if _, err := os.Stat(paths[0]); !os.IsNotExist(err) {
+		t.Error("a staged file must be removed once it was read")
+	}
+	if n, err := staged.Read(make([]byte, 1)); n != 0 || err != io.EOF {
+		t.Errorf("a second read = %d, %v, want EOF", n, err)
 	}
 }
 
@@ -125,53 +168,10 @@ func TestSendAttachmentLogFallsBackToErrorLog(t *testing.T) {
 		writeJSON(w, `{}`)
 	})
 	// The file is gone: the user must still see a log explaining it.
-	if err := tl.SendAttachmentLog(
-		"item",
-		"INFO",
-		"shot",
-		"/nonexistent/x.png",
-		"x.png",
-		time.Time{},
-	); err != nil {
-		t.Fatal(err)
-	}
+	tl.SendAttachmentLog("item", "INFO", "shot", "/nonexistent/x.png", "x.png", time.Time{})
+	flush(t, tl)
 	if len(msgs) != 1 || !strings.Contains(msgs[0], "failed to open attachment x.png") {
 		t.Errorf("logs = %q", msgs)
-	}
-}
-
-func TestSendAttachmentLogUploadRejectedKeepsMessage(t *testing.T) {
-	var msgs []string
-	tl := newTestListener(t, func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/") {
-			ct := r.Header.Get("Content-Type")
-			_ = ct
-			// reject uploads that carry a file, accept plain logs
-			if err := r.ParseMultipartForm(1 << 20); err == nil && len(r.MultipartForm.File) > 0 {
-				w.WriteHeader(http.StatusBadRequest)
-				return
-			}
-		}
-		for _, l := range decodeLogRQs(t, r) {
-			msgs = append(msgs, *l.Message)
-		}
-		writeJSON(w, `{}`)
-	})
-	path := filepath.Join(t.TempDir(), "big.bin")
-	_ = os.WriteFile(path, []byte("data"), 0o600)
-	if err := tl.SendAttachmentLog(
-		"item",
-		"INFO",
-		"my note",
-		path,
-		"big.bin",
-		time.Time{},
-	); err != nil {
-		t.Fatal(err)
-	}
-	if len(msgs) != 1 || !strings.Contains(msgs[0], "my note") ||
-		!strings.Contains(msgs[0], "could not be uploaded") {
-		t.Errorf("fallback logs = %q", msgs)
 	}
 }
 

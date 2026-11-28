@@ -198,8 +198,9 @@ func (lc *LaunchCoordinator) GetAggregatedStatus() (*ExecutionStats, error) {
 
 // FinalizeLaunch reads aggregated results and finishes the launch through the wrapper's session:
 // what is queued is sent first. forceFailed marks the launch as FAILED regardless of test results
-// (e.g. suite construction failure). The error matches gorp.ErrLaunchNotFinished when the launch
-// was not finished; errors of other requests were logged by the session already.
+// (e.g. suite construction failure). The error matches gorp.ErrLaunchNotFinished when this call
+// did not finish the launch (also after an abort: gorp.ErrSessionClosed); errors of other requests
+// were logged by the session already.
 func FinalizeLaunch(ctx context.Context, launch *gorp.Launch, forceFailed bool) error {
 	sessionID := os.Getenv("RP_SESSION_ID")
 	if sessionID == "" {
@@ -224,12 +225,19 @@ func FinalizeLaunch(ctx context.Context, launch *gorp.Launch, forceFailed bool) 
 		EndTime: time.Now(),
 		Status:  statusPtr(overallStatus),
 	})
-	if errors.Is(err, gorp.ErrLaunchNotFinished) {
-		if errors.Is(err, gorp.ErrBreakerOpen) {
+	// Finish answers the launch only on success; other errors (of items, logs) were logged already.
+	if rs == nil {
+		switch {
+		case errors.Is(err, gorp.ErrBreakerOpen):
 			// the causes were logged when they happened
 			return fmt.Errorf("%w: %w", gorp.ErrLaunchNotFinished, gorp.ErrBreakerOpen)
+		case errors.Is(err, gorp.ErrLaunchNotFinished):
+			return fmt.Errorf("failed to finish launch: %w", err)
+		default:
+			// ErrSessionClosed: the launch was aborted (or finished) already; this call did not
+			// finish it
+			return fmt.Errorf("%w: %w", gorp.ErrLaunchNotFinished, err)
 		}
-		return fmt.Errorf("failed to finish launch: %w", err)
 	}
 
 	fmt.Printf(

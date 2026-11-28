@@ -455,6 +455,7 @@ func TestFinalizeLaunchClosesTheLaunchAndPrintsTheServersLink(t *testing.T) {
 		return status, finishes
 	}
 
+	var err error
 	lc, _ := NewLaunchCoordinator(session)
 	if err := FinalizeLaunch(
 		context.Background(),
@@ -497,10 +498,21 @@ func TestFinalizeLaunchClosesTheLaunchAndPrintsTheServersLink(t *testing.T) {
 		t.Errorf("a failed spec must finish the launch FAILED, got %q", st)
 	}
 
+	// an aborted launch is not finished by FinalizeLaunch, and it says so
+	aborted := launch()
+	_ = aborted.AbortItems(context.Background(), gorp.Statuses.Stopped, time.Now())
+	_, before := lastStatus()
+	out = captureStdout(t, func() { err = FinalizeLaunch(context.Background(), aborted, false) })
+	if _, after := lastStatus(); !errors.Is(err, gorp.ErrLaunchNotFinished) ||
+		!errors.Is(err, gorp.ErrSessionClosed) || after != before ||
+		strings.Contains(out, "SUCCESS") {
+		t.Errorf("after an abort: err=%v, finishes %d -> %d, output=%q", err, before, after, out)
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, before := lastStatus()
-	err := FinalizeLaunch(ctx, launch(), false)
+	_, before = lastStatus()
+	err = FinalizeLaunch(ctx, launch(), false)
 	if _, after := lastStatus(); !errors.Is(err, gorp.ErrLaunchNotFinished) || after != before {
 		t.Errorf(
 			"a canceled context must stop finalization (err=%v, finishes %d -> %d)",

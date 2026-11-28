@@ -13,7 +13,6 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 )
 
 // fakeStart is an item start as fakeRP stored it.
@@ -72,6 +71,9 @@ func newFakeRP(t *testing.T) *fakeRP {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/v2/prj/launch", func(w http.ResponseWriter, r *http.Request) {
 		body := decodeBody(t, r)
+		if body == nil {
+			return
+		}
 		f.mu.Lock()
 		f.launchStarts = append(f.launchStarts, body)
 		hook := f.onLaunchStart
@@ -89,6 +91,9 @@ func newFakeRP(t *testing.T) *fakeRP {
 		"PUT /api/v2/prj/launch/{id}/finish",
 		func(w http.ResponseWriter, r *http.Request) {
 			body := decodeBody(t, r)
+			if body == nil {
+				return
+			}
 			f.mu.Lock()
 			if f.inflight != 0 {
 				f.violations = append(
@@ -112,6 +117,9 @@ func newFakeRP(t *testing.T) *fakeRP {
 	)
 	startItem := func(w http.ResponseWriter, r *http.Request) {
 		body := decodeBody(t, r)
+		if body == nil {
+			return
+		}
 		id, _ := body["uuid"].(string)
 		name, _ := body["name"].(string)
 		parent := r.PathValue("parent")
@@ -144,6 +152,9 @@ func newFakeRP(t *testing.T) *fakeRP {
 	mux.HandleFunc("POST /api/v2/prj/item/{parent}", startItem)
 	mux.HandleFunc("PUT /api/v2/prj/item/{id}", func(w http.ResponseWriter, r *http.Request) {
 		body := decodeBody(t, r)
+		if body == nil {
+			return
+		}
 		f.mu.Lock()
 		f.inflight++
 		hook := f.onFinish
@@ -164,8 +175,16 @@ func newFakeRP(t *testing.T) *fakeRP {
 		writeJSON(w, http.StatusOK, map[string]string{"message": "finished"})
 	})
 	mux.HandleFunc("POST /api/v2/prj/log", func(w http.ResponseWriter, r *http.Request) {
+		// A client that gave up during the upload leaves a body that can't be parsed. Resty even ends
+		// a canceled upload well-formed: its part reader stops at the cancel (gracefulStopReader), and
+		// the closing boundary is still written, so the JSON part is cut short. The client doesn't wait
+		// for the answer of such a request: nothing to check.
 		var batch []map[string]any
-		require.NoError(t, json.Unmarshal([]byte(r.FormValue("json_request_part")), &batch))
+		if r.ParseMultipartForm(32<<20) != nil ||
+			json.Unmarshal([]byte(r.FormValue("json_request_part")), &batch) != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
 		// a server notices that the client went away only once the body is read
 		_, _ = io.Copy(io.Discard, r.Body)
 		f.mu.Lock()
@@ -301,14 +320,18 @@ func (f *fakeRP) requests() (starts, finishes, logRequests int) {
 	return len(f.starts), len(f.finishes), f.logRequests
 }
 
+// decodeBody reads the JSON body of a request; nil when the client went away before it was read, or
+// when it is not JSON (an assertion fails then). Handlers don't run in the test goroutine: no require.
 func decodeBody(t *testing.T, r *http.Request) map[string]any {
 	t.Helper()
 	body := map[string]any{}
 	// read to the end: a server notices that the client went away only once the body is read
 	data, err := io.ReadAll(r.Body)
-	require.NoError(t, err)
-	if len(data) > 0 {
-		require.NoError(t, json.Unmarshal(data, &body))
+	if err != nil {
+		return nil
+	}
+	if len(data) > 0 && !assert.NoError(t, json.Unmarshal(data, &body)) {
+		return nil
 	}
 	return body
 }

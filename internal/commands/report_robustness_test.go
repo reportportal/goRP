@@ -586,3 +586,77 @@ func TestReporter_FailureAfterInputEndedStopsReporting(t *testing.T) {
 	)
 	assert.Equal(t, "INTERRUPTED", rec.launchFinish["status"])
 }
+
+func TestReportLaunch_CancelWithAFullQueueInterruptsAtOnce(t *testing.T) {
+	t.Parallel()
+
+	project := "testproj"
+	arrived := make(chan struct{})
+	var once sync.Once
+	var mu sync.Mutex
+	var launchFinish []string
+	prefix := "/api/v2/" + project
+	reply := func(w http.ResponseWriter, body map[string]string) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(body)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST "+prefix+"/launch", func(w http.ResponseWriter, _ *http.Request) {
+		reply(w, map[string]string{"id": "launch-uuid-1"})
+	})
+	mux.HandleFunc("PUT "+prefix+"/launch/", func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		launchFinish = append(launchFinish, string(b))
+		mu.Unlock()
+		reply(w, map[string]string{"id": "launch-uuid-1"})
+	})
+	// the first start hangs: the worker of the session waits in it and the queue fills up
+	mux.HandleFunc("POST "+prefix+"/item/", func(w http.ResponseWriter, r *http.Request) {
+		var body struct{ UUID string }
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		first := false
+		once.Do(func() { first = true; close(arrived) })
+		if first {
+			select {
+			case <-r.Context().Done():
+			case <-time.After(20 * time.Second):
+			}
+			return
+		}
+		reply(w, map[string]string{"id": body.UUID})
+	})
+	mux.HandleFunc("PUT "+prefix+"/item/", func(w http.ResponseWriter, _ *http.Request) {
+		reply(w, map[string]string{"message": "finished"})
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	// more tests than the queue of the session holds (1024): the reporter blocks on the full queue
+	lines := make([]string, 0, 1500)
+	for i := range 1500 {
+		lines = append(lines, fmt.Sprintf(
+			`{"time":"2025-01-01T00:00:00Z","action":"run","package":"p","test":"Test%d"}`, i,
+		))
+	}
+	file := writeEvents(t, lines)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go func() {
+		<-arrived
+		time.Sleep(300 * time.Millisecond) // the queue is full by now
+		cancel()
+	}()
+	cfg := &clientConfig{URL: srv.URL, Project: project, ApiKey: "tok"}
+	start := time.Now()
+	_, _, err := reportLaunch(ctx, cfg, reportCmd(file, "launch", false))
+	require.ErrorIs(t, err, context.Canceled)
+	// without reacting to the cancel the reporter would wait for the hanging start (20 s here)
+	assert.Less(t, time.Since(start), 5*time.Second)
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, launchFinish, 1, "a canceled run must not leave the launch IN_PROGRESS")
+	assert.Contains(t, launchFinish[0], `"status":"INTERRUPTED"`)
+}

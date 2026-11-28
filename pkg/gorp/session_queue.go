@@ -200,22 +200,23 @@ func (s *Session) runStart(op *sessionOp) {
 	}
 	effect := s.record(s.opCtx, started, err)
 	if err != nil {
+		canceled := canceledBySession(s.opCtx, effect)
+		if canceled {
+			// why it was canceled: the breaker opened (maybe because of a log batch) or Abort
+			err = fmt.Errorf("%w: %w", s.dropReason(), err)
+		}
 		it.cause = err
 		it.err = fmt.Errorf("start item %q (%s): %w", it.name, it.uuid, err)
 		// no answer: the server may have stored the item, Abort finishes it
-		if effect == breakerFailure || s.opCtx.Err() != nil {
-			s.addOpen(it)
+		if effect == breakerFailure || canceled {
+			s.addOpenWithParents(it)
 		}
-		s.reportUnlessCanceled(it.err)
+		s.reportUnlessCanceled(it.err, canceled)
 		return
 	}
 
 	it.ok = true
-	// an item that gets a new child is running again (a container that is reused), see Launch.Abort
-	for p := it.parent; p != nil && !p.foreign; p = p.parent {
-		s.addOpen(p)
-	}
-	s.addOpen(it)
+	s.addOpenWithParents(it)
 }
 
 func (s *Session) runFinish(op *sessionOp) {
@@ -230,12 +231,16 @@ func (s *Session) runFinish(op *sessionOp) {
 	started := s.breaker.generation()
 	_, err := s.client.FinishTest(s.opCtx, it.uuid, op.finish)
 	effect := s.record(s.opCtx, started, err)
-	if err == nil || (effect != breakerFailure && s.opCtx.Err() == nil) {
+	canceled := canceledBySession(s.opCtx, effect)
+	if err == nil || (effect != breakerFailure && !canceled) {
 		// answered: finishing it again with the status of an abort can't change that
 		s.removeOpen(it)
 	}
 	if err != nil {
-		s.reportUnlessCanceled(fmt.Errorf("finish item %q (%s): %w", it.name, it.uuid, err))
+		s.reportUnlessCanceled(
+			fmt.Errorf("finish item %q (%s): %w", it.name, it.uuid, err),
+			canceled,
+		)
 	}
 }
 
@@ -253,12 +258,12 @@ func (s *Session) runLog(op *sessionOp) {
 
 // observeBatch is told about every log request by the batcher, from the goroutine of the request.
 func (s *Session) observeBatch(started uint64, logs int, err error) {
-	s.record(s.ctx, started, err)
+	effect := s.record(s.ctx, started, err)
 	if err == nil {
 		return
 	}
-	if s.ctx.Err() != nil {
-		// the session was canceled: the logs are dropped, which Close reports once
+	if canceledBySession(s.ctx, effect) {
+		// the session was canceled: the logs are dropped, which Close or Abort reports once
 		s.mu.Lock()
 		s.droppedLogs += logs
 		s.mu.Unlock()
@@ -292,10 +297,17 @@ func (s *Session) trip(cause error) {
 	s.cancel()
 }
 
+// canceledBySession reports whether a request failed because the session canceled ctx: it got no
+// answer (see classifyResult) and ctx is done. effect is classified before the breaker trips, so the
+// request that trips it is not taken for canceled: it was answered, or failed on its own.
+func canceledBySession(ctx context.Context, effect breakerEffect) bool {
+	return effect == breakerIgnore && ctx.Err() != nil
+}
+
 // reportUnlessCanceled reports an error of the worker, unless the session canceled the request
 // itself: such operations are counted as dropped.
-func (s *Session) reportUnlessCanceled(err error) {
-	if s.opCtx.Err() != nil {
+func (s *Session) reportUnlessCanceled(err error, canceled bool) {
+	if canceled {
 		if !s.aborting() {
 			s.mu.Lock()
 			s.droppedOps++
@@ -317,6 +329,15 @@ func (s *Session) addOpen(it *Item) {
 	}
 	s.openSeq++
 	s.open[it] = s.openSeq
+}
+
+// addOpenWithParents puts an item and its parents into the open set: a container that gets a new
+// child (or one that may have been stored) runs again, see Launch.Abort. Called by the worker only.
+func (s *Session) addOpenWithParents(it *Item) {
+	for p := it.parent; p != nil && !p.foreign; p = p.parent {
+		s.addOpen(p)
+	}
+	s.addOpen(it)
 }
 
 func (s *Session) removeOpen(it *Item) {

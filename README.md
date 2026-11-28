@@ -581,6 +581,42 @@ func report(ctx context.Context) error {
 }
 ```
 
+### Reporting session
+
+`gorp.Session` does the bookkeeping an agent needs on top of `ReportingClient`: it sends starts,
+finishes and logs in the background, in the order of the calls, with a parent always before its children.
+Calls that report return at once and never fail; errors go to an optional handler and are returned by
+`Flush`, `Close`, `Launch.Finish` and `Launch.Abort`.
+
+```go
+s := gorp.NewSession(client, gorp.WithErrorHandler(func(err error) { log.Println(err) }))
+launch, err := s.StartLaunch(ctx, &openapi.StartLaunchRQ{Name: "My test run", StartTime: time.Now()})
+if err != nil {
+    return err
+}
+suite := launch.StartItem(nil, &openapi.StartTestItemRQ{Name: "suite", Type: string(gorp.TestItemTypes.Suite), StartTime: time.Now()})
+test := launch.StartItem(suite, &openapi.StartTestItemRQ{Name: "TestA", Type: string(gorp.TestItemTypes.Step), StartTime: time.Now()})
+test.Log(&openapi.SaveLogRQ{Level: openapi.PtrString(gorp.LogLevelInfo), Time: time.Now(), Message: openapi.PtrString("hello")})
+test.Finish(&openapi.FinishTestItemRQ{Status: gorp.Statuses.Passed.Ptr(), EndTime: time.Now()})
+suite.Finish(&openapi.FinishTestItemRQ{Status: gorp.Statuses.Passed.Ptr(), EndTime: time.Now()})
+
+finishCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+defer cancel()
+_, err = launch.Finish(finishCtx, &openapi.FinishExecutionRQ{EndTime: time.Now()})
+if errors.Is(err, gorp.ErrLaunchNotFinished) {
+    // the server did not answer in time: don't leave the launch In Progress
+    _ = launch.Abort(context.WithoutCancel(ctx), gorp.Statuses.Stopped, time.Now())
+}
+```
+
+- When the start of an item fails, its finish, logs and children are not sent (`gorp.ErrNotStarted`).
+- After 3 requests in a row get no answer or a 5xx, the session stops reporting (`gorp.ErrBreakerOpen`,
+  `WithBreakerThreshold`); `Launch.Abort` then finishes the launch once the server answers again.
+- `AttachLaunch(uuid)` reports into a launch started elsewhere and never finishes it; `Launch.Item(uuid)`
+  is a handle of an item started by another process.
+- Names, `uniqueId`, descriptions and attributes are shortened to the server limits below
+  (`WithoutTruncation` turns it off). The session adds no retries: pass `gorp.WithRetry` to the client.
+
 ### Server limits
 
 The server rejects a request with a name that is too long and silently cuts long descriptions.

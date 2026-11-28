@@ -409,7 +409,8 @@ Key `ReportingClient` methods (all take `ctx context.Context` first; `*Raw` vari
 | `SaveLogs` | Batch-save logs, no file attachments |
 | `SaveLogMultipart` | Batch-save logs with file attachments (`[]Multipart`); returns only the first log's ID |
 | `SaveLogBatch` | Same request, returns a `LogBatchEntry` for every log. The server answers 201 even when it rejects a log: check `entry.Failed()` / `entry.Reason()` |
-| `NewLogBatcher` | `LogBatcher`: `Add(log, files...)` queues, batches are sent in the background (10 logs, 16 MiB, 49 attachments, every 5 s, 4 requests in flight; `LogBatcherOptions`), `Close()` sends the rest and returns request errors and rejected logs (`*LogBatchError`) |
+| `NewLogBatcher` | `LogBatcher`: `Add(log, files...)` queues, batches are sent in the background (10 logs, 16 MiB, 49 attachments, every 5 s, 4 requests in flight; `LogBatcherOptions`, `OnBatch` hook), `Sync(ctx)` sends and waits without closing, `Close()` sends the rest and returns request errors and rejected logs (`*LogBatchError`) |
+| `NewSession` | `Session`: ordered asynchronous reporting of one launch — `StartLaunch`/`AttachLaunch` → `Launch.StartItem(parent, rq)` (returns at once, client UUID), `Item.Log`/`Launch.Log`, `Item.Finish`, `Session.Flush(ctx)`, `Launch.Finish(ctx)`; on `ErrLaunchNotFinished` (ctx ended, breaker open) call `Launch.Abort(ctx, status, endTime)`. Options: `WithErrorHandler`, `WithBreakerThreshold` (3), `WithLogBatching`, `WithoutTruncation` |
 
 File attachments implement the `Multipart` interface (`multipart.go`):
 

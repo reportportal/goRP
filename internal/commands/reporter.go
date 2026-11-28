@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	gorppkg "github.com/reportportal/goRP/v5/pkg/gorp"
@@ -110,6 +111,12 @@ type reporter struct {
 	reportErr    error
 	reportFailed chan struct{}
 	failOnce     sync.Once
+	// interruptOnce: the launch is interrupted once, by receive or by the cancel of ctx (see watch);
+	// lastEventTime is the end time the cancel interrupts it with
+	interruptOnce sync.Once
+	lastEventTime atomic.Pointer[time.Time]
+	// stopWatch stops the reaction to the cancel of ctx, see watch
+	stopWatch func()
 	// openItems are the started, not yet finished items (suites and tests) in start order. They are
 	// the state of the stream (which test can be a parent), Launch.Abort finishes what is left open.
 	openItems        []*gorppkg.Item
@@ -257,6 +264,11 @@ func (r *reporter) reportEvent(ev *testEvent) error {
 func (r *reporter) receive() error {
 	// stops the goroutines of the session on every way out; after Finish or Abort it does nothing
 	defer func() { _ = r.session.Close(r.ctx) }()
+	defer func() {
+		if r.stopWatch != nil {
+			r.stopWatch()
+		}
+	}()
 
 	held := time.NewTicker(pendingLogMaxAge)
 	defer held.Stop()
@@ -279,6 +291,8 @@ func (r *reporter) receive() error {
 				return err
 			}
 			r.started = true
+			r.setLastEventTime(prevEventTime)
+			r.watch()
 		}
 
 		// report event to ReportPortal
@@ -290,6 +304,7 @@ func (r *reporter) receive() error {
 		// remember last's event time
 		// for RP's finishLaunch
 		prevEventTime = ev.Time
+		r.setLastEventTime(ev.Time)
 	}
 
 	// reporting failed: the events that are left are not read (fail fast)
@@ -351,8 +366,34 @@ func (r *reporter) flushUntilFailed() error {
 	return r.session.Flush(ctx)
 }
 
+// watch interrupts the launch as soon as ctx is canceled, from a goroutine of its own: receive may be
+// blocked on the full queue of the session behind a request that hangs, and the Abort of interrupt is
+// what drops the queue and releases it. stopWatch ends the watch and waits for an interrupt under way.
+func (r *reporter) watch() {
+	done := make(chan struct{})
+	stop := context.AfterFunc(r.ctx, func() {
+		defer close(done)
+		r.interrupt(*r.lastEventTime.Load())
+	})
+	r.stopWatch = func() {
+		if !stop() {
+			<-done
+		}
+	}
+}
+
+// setLastEventTime stores a copy: the watch reads it from another goroutine.
+func (r *reporter) setLastEventTime(t time.Time) {
+	r.lastEventTime.Store(&t)
+}
+
 // fail is the error handler of the session: the first reporting error stops the reporter.
 func (r *reporter) fail(err error) {
+	// what is reported after the cancel interrupted the launch is refused by the session: not the
+	// reason of the failure, which is the cancel
+	if r.ctx.Err() != nil && errors.Is(err, gorppkg.ErrSessionClosed) {
+		return
+	}
 	r.failOnce.Do(func() {
 		r.reportErr = err
 		close(r.reportFailed)
@@ -403,6 +444,11 @@ func (r *reporter) interrupt(endTime time.Time) {
 	if r.launch == nil {
 		return
 	}
+	// once: on a cancel both receive and the watch get here, and the second waits for the first
+	r.interruptOnce.Do(func() { r.abort(endTime) })
+}
+
+func (r *reporter) abort(endTime time.Time) {
 	// the original context may be the reason we are here
 	ctx := context.WithoutCancel(r.ctx)
 	// the error includes the reporting errors not returned yet, among them the one that got us here

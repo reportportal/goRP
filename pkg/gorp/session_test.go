@@ -1108,8 +1108,9 @@ func TestLaunch_AbortDuringFinishWaitsForIt(t *testing.T) {
 	rp := newFakeRP(t)
 	arrived := make(chan struct{})
 	release := make(chan struct{})
+	var once sync.Once
 	rp.onLaunchFinish = func(_ http.ResponseWriter, _ *http.Request, _ map[string]any) bool {
-		close(arrived)
+		once.Do(func() { close(arrived) }) // a second launch finish fails the assertions below
 		<-release
 		return false
 	}

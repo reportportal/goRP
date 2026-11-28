@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"sync"
@@ -128,14 +129,19 @@ func (o LogBatcherOptions) withDefaults() LogBatcherOptions {
 }
 
 // LogBatcher collects logs and sends them to ReportPortal in batches. A batch is sent when it has
-// MaxEntries logs, when the next log would take it over MaxBytes or MaxAttachments, when FlushInterval
-// has passed, and on Flush and Close.
+// MaxEntries logs, when the next log would take it over MaxBytes or MaxAttachments or has the file
+// name of a log in it, when FlushInterval has passed, and on Flush and Close.
 //
 // Requests are sent in the background, up to MaxInFlight at a time; their errors, including logs the
 // server answered but did not accept (LogBatchError), are returned by Close and passed to
 // LogBatcherOptions.OnBatch as they happen. Sync waits for the requests without closing. A failed batch is not
 // sent again: ReportPortal has no key to recognize a log it has seen already, so a repeated batch
 // could store its logs twice.
+//
+// The attachments of a batch are loaded (Multipart.Load) right before its request. A log whose
+// attachment can't be loaded is left out and reported in the LogBatchError of the batch; the other
+// logs are sent. An answer that rejects the whole request (a 4xx or 5xx, e.g. an upload over the
+// server's size limit) loses all logs of the batch.
 //
 // Add and Flush may be called from several goroutines. Close must not run concurrently with Add.
 type LogBatcher struct {
@@ -157,7 +163,11 @@ type LogBatcher struct {
 	mu    sync.Mutex
 	logs  []*openapi.SaveLogRQ
 	files []Multipart
-	bytes int
+	// owners are the indexes in logs of the logs the files belong to
+	owners []int
+	bytes  int
+	// fileNames are the File.Name of the logs of the current batch, see Add
+	fileNames map[string]struct{}
 	// taken numbers the batches; unfinished are the numbers of the batches whose request has not
 	// ended yet, from the moment they are taken, and finished is closed and replaced when one ends
 	taken       uint64
@@ -215,13 +225,20 @@ func (b *LogBatcher) flushPeriodically() {
 }
 
 // Add puts a log and its attachments into the current batch and sends the batch if it is complete.
-// The name of an attachment must be the File.Name of the log, see ReportingClient.SaveLogBatch.
+// The name of an attachment must be the File.Name of the log, see ReportingClient.SaveLogBatch. Logs
+// with the same file name never share a request: ReportPortal hands the parts of one name to the
+// logs in order, and a log it rejects before it takes its part (an invalid level, say) would give
+// its file to the next log of that name.
 // The batcher owns the log from here on: it must not be changed after Add.
 //
 // Add blocks while MaxInFlight requests are under way. It returns ErrLogBatcherClosed after Close;
 // errors of the requests are returned by Close.
 func (b *LogBatcher) Add(log *openapi.SaveLogRQ, files ...Multipart) error {
 	size := logSize(log, files)
+	fileName := ""
+	if log != nil && log.File != nil {
+		fileName = log.File.GetName()
+	}
 
 	b.mu.Lock()
 	if b.closed {
@@ -230,9 +247,19 @@ func (b *LogBatcher) Add(log *openapi.SaveLogRQ, files ...Multipart) error {
 	}
 	// the log does not fit into the current batch: send that first
 	var before, after *logBatch
+	_, repeated := b.fileNames[fileName]
 	if len(b.logs) > 0 &&
-		(b.bytes+size > b.opts.MaxBytes || len(b.files)+len(files) > b.opts.MaxAttachments) {
+		(b.bytes+size > b.opts.MaxBytes || len(b.files)+len(files) > b.opts.MaxAttachments || repeated) {
 		before = b.take()
+	}
+	if fileName != "" {
+		if b.fileNames == nil {
+			b.fileNames = map[string]struct{}{}
+		}
+		b.fileNames[fileName] = struct{}{}
+	}
+	for range files {
+		b.owners = append(b.owners, len(b.logs))
 	}
 	b.logs = append(b.logs, log)
 	b.files = append(b.files, files...)
@@ -320,9 +347,10 @@ func (b *LogBatcher) Close() error {
 
 // logBatch is the content of one request.
 type logBatch struct {
-	n     uint64
-	logs  []*openapi.SaveLogRQ
-	files []Multipart
+	n      uint64
+	logs   []*openapi.SaveLogRQ
+	files  []Multipart
+	owners []int
 }
 
 // take empties the current batch and returns it, or nil if there is nothing to send. The caller
@@ -332,9 +360,9 @@ func (b *LogBatcher) take() *logBatch {
 		return nil
 	}
 	b.taken++
-	batch := &logBatch{n: b.taken, logs: b.logs, files: b.files}
+	batch := &logBatch{n: b.taken, logs: b.logs, files: b.files, owners: b.owners}
 	b.unfinished[batch.n] = struct{}{}
-	b.logs, b.files, b.bytes = nil, nil, 0
+	b.logs, b.files, b.owners, b.bytes, b.fileNames = nil, nil, nil, 0, nil
 	return batch
 }
 
@@ -408,11 +436,98 @@ func (b *LogBatcher) runWithoutSlot(batch *logBatch) error {
 }
 
 func (b *LogBatcher) request(batch *logBatch) error {
-	entries, err := b.client.SaveLogBatch(b.ctx, batch.logs, batch.files)
-	if err != nil {
-		return fmt.Errorf("sending a batch of %d logs: %w", len(batch.logs), err)
+	logs, files, unreadable := batch.load()
+	if len(logs) == 0 {
+		// not an answer of the server, so no LogBatchError
+		return fmt.Errorf(
+			"sending a batch of %d logs: no log is left: %w",
+			len(batch.logs),
+			errors.Join(unreadable...),
+		)
 	}
-	return checkLogBatch(entries, len(batch.logs))
+	entries, err := b.client.SaveLogBatch(b.ctx, logs, files)
+	if err != nil {
+		err = fmt.Errorf("sending a batch of %d logs: %w", len(logs), err)
+		if len(unreadable) > 0 {
+			err = fmt.Errorf(
+				"%w; %d more logs were not sent: %w",
+				err,
+				len(unreadable),
+				unreadable[0],
+			)
+		}
+		return err
+	}
+	failed := make([]LogBatchEntry, 0, len(unreadable))
+	for _, err := range unreadable {
+		failed = append(failed, LogBatchEntry{Message: err.Error()})
+	}
+	var batchErr *LogBatchError
+	if errors.As(checkLogBatch(entries, len(logs)), &batchErr) {
+		failed = append(failed, batchErr.Failed...)
+	}
+	if len(failed) == 0 {
+		return nil
+	}
+	return &LogBatchError{Failed: failed, Total: len(batch.logs)}
+}
+
+// loadedMultipart is an attachment Load was called for already. It hands out the reader of that call
+// itself, so that the request can still close it (an *os.File, say) or seek in it.
+type loadedMultipart struct {
+	name, contentType string
+	reader            io.Reader
+}
+
+//nolint:nonamedreturns // as Multipart
+func (m *loadedMultipart) Load() (fileName, contentType string, reader io.Reader, err error) {
+	return m.name, m.contentType, m.reader, nil
+}
+
+// load loads the attachments of a batch before the request, so that one that can't be loaded loses
+// its own log only, not the batch. It returns the logs and the loaded attachments to send, and an error
+// for every log that is left out.
+func (batch *logBatch) load() ([]*openapi.SaveLogRQ, []Multipart, []error) {
+	loaded := make([]Multipart, len(batch.files))
+	bad := map[int]error{}
+	for i, file := range batch.files {
+		owner := batch.owners[i]
+		if _, ok := bad[owner]; ok {
+			continue
+		}
+		name, contentType, reader, err := file.Load()
+		if err == nil && name == "" {
+			err = errMultipartFilename
+		}
+		if err != nil {
+			bad[owner] = err
+			continue
+		}
+		loaded[i] = &loadedMultipart{name: name, contentType: contentType, reader: reader}
+	}
+	if len(bad) == 0 {
+		return batch.logs, loaded, nil
+	}
+
+	logs := make([]*openapi.SaveLogRQ, 0, len(batch.logs)-len(bad))
+	unreadable := make([]error, 0, len(bad))
+	for i, log := range batch.logs {
+		if err, ok := bad[i]; ok {
+			unreadable = append(
+				unreadable,
+				fmt.Errorf("attachment of log %q can't be read: %w", log.GetMessage(), err),
+			)
+			continue
+		}
+		logs = append(logs, log)
+	}
+	files := make([]Multipart, 0, len(loaded))
+	for i, file := range loaded {
+		if _, ok := bad[batch.owners[i]]; !ok {
+			files = append(files, file)
+		}
+	}
+	return logs, files, unreadable
 }
 
 // checkLogBatch turns the answer for a batch into an error if a log was not accepted. Only entries

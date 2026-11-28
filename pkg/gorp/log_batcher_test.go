@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -479,4 +481,117 @@ func TestLogBatcher_OnBatchGetsEveryResult(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	assert.Equal(t, map[string]int{"failed": 1, "ok": 1, "rejected": 1}, results)
+}
+
+// An attachment that can't be read loses its own log only: the other logs of the batch are sent.
+func TestLogBatcher_UnreadableAttachmentDropsOnlyItsLog(t *testing.T) {
+	t.Parallel()
+
+	srv := newLogServer(t)
+	var results []error
+	b := NewLogBatcher(t.Context(), srv.client(t), LogBatcherOptions{
+		FlushInterval: noTimer,
+		OnBatch:       func(_ int, err error) { results = append(results, err) },
+	})
+	missing, err := os.Create(filepath.Join(t.TempDir(), "gone.txt"))
+	require.NoError(t, err)
+	require.NoError(t, missing.Close())
+	require.NoError(t, os.Remove(missing.Name()))
+
+	require.NoError(t, b.Add(testLog("before")))
+	gone := testLog("gone")
+	gone.File = &openapi.File{Name: openapi.PtrString("gone.txt")}
+	require.NoError(t, b.Add(gone, &FileMultipart{File: missing}))
+	ok := testLog("ok")
+	ok.File = &openapi.File{Name: openapi.PtrString("ok.txt")}
+	require.NoError(t, b.Add(ok, &ReaderMultipart{
+		FileName: "ok.txt", ContentType: "text/plain", Reader: strings.NewReader("content"),
+	}))
+	err = b.Close()
+
+	var batchErr *LogBatchError
+	require.ErrorAs(t, err, &batchErr)
+	assert.Equal(t, 3, batchErr.Total)
+	require.Len(t, batchErr.Failed, 1)
+	assert.Contains(t, batchErr.Failed[0].Reason(), "gone.txt")
+	require.Len(t, srv.received(), 1)
+	assert.Equal(t, []string{"before", "ok"}, srv.received()[0].Messages)
+	assert.Equal(t, []string{"ok.txt"}, srv.received()[0].Files)
+	require.Len(t, results, 1)
+	require.ErrorAs(t, results[0], &batchErr)
+}
+
+// Only unreadable attachments: no request is sent. That is not an answer of the server, so it is no
+// LogBatchError (which the breaker of a session takes for one).
+func TestLogBatcher_NoRequestWhenNoLogIsLeft(t *testing.T) {
+	t.Parallel()
+
+	srv := newLogServer(t)
+	b := NewLogBatcher(t.Context(), srv.client(t), LogBatcherOptions{FlushInterval: noTimer})
+	log := testLog("nameless")
+	log.File = &openapi.File{Name: openapi.PtrString("x.txt")}
+	require.NoError(t, b.Add(log, &ReaderMultipart{Reader: strings.NewReader("content")}))
+	err := b.Close()
+	require.ErrorIs(t, err, errMultipartFilename)
+	var batchErr *LogBatchError
+	require.NotErrorAs(t, err, &batchErr)
+	assert.Empty(t, srv.received())
+}
+
+// Two logs with the same file name never share a request: ReportPortal hands the parts of one name
+// to the logs in order, and a log it rejects before it takes its part shifts the parts of the next.
+func TestLogBatcher_SameFileNameStartsANewBatch(t *testing.T) {
+	t.Parallel()
+
+	srv := newLogServer(t)
+	b := NewLogBatcher(
+		t.Context(),
+		srv.client(t),
+		LogBatcherOptions{FlushInterval: noTimer, MaxInFlight: 1},
+	)
+	add := func(msg, file string) {
+		log := testLog(msg)
+		var files []Multipart
+		if file != "" {
+			log.File = &openapi.File{Name: openapi.PtrString(file)}
+			files = append(files, &ReaderMultipart{
+				FileName: file, ContentType: "text/plain", Reader: strings.NewReader(msg),
+			})
+		}
+		require.NoError(t, b.Add(log, files...))
+	}
+	add("a1", "a.png")
+	add("b1", "b.png")
+	add("text", "")
+	add("a2", "a.png")
+	add("b2", "b.png")
+	add("c1", "c.png")
+	add("b3", "b.png")
+	require.NoError(t, b.Close())
+
+	var messages [][]string
+	for _, rq := range srv.received() {
+		messages = append(messages, rq.Messages)
+	}
+	assert.Equal(t, [][]string{{"a1", "b1", "text"}, {"a2", "b2", "c1"}, {"b3"}}, messages)
+}
+
+// The request still gets the reader of the attachment itself, so that it closes the file of a
+// FileMultipart once it has sent it, as before the batcher loaded attachments in advance.
+func TestLogBatcher_FileOfAnAttachmentIsClosedAfterTheRequest(t *testing.T) {
+	t.Parallel()
+
+	srv := newLogServer(t)
+	b := NewLogBatcher(t.Context(), srv.client(t), LogBatcherOptions{FlushInterval: noTimer})
+	path := filepath.Join(t.TempDir(), "evidence.txt")
+	require.NoError(t, os.WriteFile(path, []byte("content"), 0o600))
+	file, err := os.Open(path)
+	require.NoError(t, err)
+	log := testLog("with file")
+	log.File = &openapi.File{Name: openapi.PtrString("evidence.txt")}
+	require.NoError(t, b.Add(log, &FileMultipart{File: file}))
+	require.NoError(t, b.Close())
+
+	assert.Equal(t, []string{"evidence.txt"}, srv.received()[0].Files)
+	require.ErrorIs(t, file.Close(), os.ErrClosed, "the request closed the file")
 }

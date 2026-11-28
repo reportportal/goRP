@@ -29,8 +29,10 @@ type sessionOp struct {
 	finish *openapi.FinishTestItemRQ
 	log    *openapi.SaveLogRQ
 	files  []Multipart
-	// done of a barrier is closed when the worker reaches it, or when the barrier is dropped
-	done chan struct{}
+	// done of a barrier is closed when the worker reaches it, or when the barrier is dropped; dropped
+	// is set before
+	done    chan struct{}
+	dropped bool
 }
 
 // enqueue puts an operation into the queue. While the queue is full it waits for room, or for ctx
@@ -151,6 +153,7 @@ func (s *Session) drop(ops []*sessionOp, counted bool) {
 	for _, op := range ops {
 		switch op.kind {
 		case opBarrier:
+			op.dropped = true
 			close(op.done)
 			continue
 		case opStart:
@@ -266,6 +269,7 @@ func (s *Session) observeBatch(started uint64, logs int, err error) {
 		// the session was canceled: the logs are dropped, which Close or Abort reports once
 		s.mu.Lock()
 		s.droppedLogs += logs
+		s.logsDroppedEver += logs
 		s.mu.Unlock()
 		return
 	}

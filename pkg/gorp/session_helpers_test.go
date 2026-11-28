@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 )
@@ -52,8 +53,9 @@ type fakeRP struct {
 	finishes       []fakeFinish
 	logs           []map[string]any
 	logRequests    int
-	inflight       int
-	violations     []string
+	// inflight are the item requests and log batches under way, see endingWriter
+	inflight   map[*endingWriter]struct{}
+	violations []string
 	// known are UUIDs of items started elsewhere (Launch.Item) that children may name as parent
 	known map[string]bool
 
@@ -66,7 +68,11 @@ type fakeRP struct {
 
 func newFakeRP(t *testing.T) *fakeRP {
 	t.Helper()
-	f := &fakeRP{answered: map[string]bool{}, known: map[string]bool{}}
+	f := &fakeRP{
+		answered: map[string]bool{},
+		known:    map[string]bool{},
+		inflight: map[*endingWriter]struct{}{},
+	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/v2/prj/launch", func(w http.ResponseWriter, r *http.Request) {
@@ -94,13 +100,8 @@ func newFakeRP(t *testing.T) *fakeRP {
 			if body == nil {
 				return
 			}
+			f.checkNothingUnderWay()
 			f.mu.Lock()
-			if f.inflight != 0 {
-				f.violations = append(
-					f.violations,
-					fmt.Sprintf("launch finish with %d requests under way", f.inflight),
-				)
-			}
 			body["_launch"] = r.PathValue("id")
 			f.launchFinishes = append(f.launchFinishes, body)
 			hook := f.onLaunchFinish
@@ -131,10 +132,9 @@ func newFakeRP(t *testing.T) *fakeRP {
 				fmt.Sprintf("start of %q before its parent %s was answered", name, parent),
 			)
 		}
-		f.inflight++
 		hook := f.onStart
 		f.mu.Unlock()
-		w = f.ending(w)
+		w = f.ending(w, r)
 		defer w.(*endingWriter).end()
 
 		if hook != nil && hook(w, r, body) {
@@ -156,10 +156,9 @@ func newFakeRP(t *testing.T) *fakeRP {
 			return
 		}
 		f.mu.Lock()
-		f.inflight++
 		hook := f.onFinish
 		f.mu.Unlock()
-		w = f.ending(w)
+		w = f.ending(w, r)
 		defer w.(*endingWriter).end()
 
 		if hook != nil && hook(w, r, body) {
@@ -201,10 +200,9 @@ func newFakeRP(t *testing.T) *fakeRP {
 				)
 			}
 		}
-		f.inflight++
 		hook := f.onLog
 		f.mu.Unlock()
-		w = f.ending(w)
+		w = f.ending(w, r)
 		defer w.(*endingWriter).end()
 
 		if hook != nil && hook(w, r, nil) {
@@ -238,38 +236,84 @@ func newFakeRP(t *testing.T) *fakeRP {
 }
 
 // endingWriter ends a request for the checks of fakeRP as soon as its answer is written: the client
-// may send the next request right after it.
+// may send the next request right after it. A request that ends without an answer was given up by
+// the client (its context is done), see checkNothingUnderWay.
 type endingWriter struct {
 	http.ResponseWriter
-	once sync.Once
-	f    *fakeRP
+	f        *fakeRP
+	once     sync.Once
+	done     chan struct{}
+	answered bool // set before done is closed
 }
 
-func (f *fakeRP) ending(w http.ResponseWriter) http.ResponseWriter {
-	return &endingWriter{ResponseWriter: w, f: f}
+// ending registers a request as under way until its answer is written or the handler returns.
+func (f *fakeRP) ending(w http.ResponseWriter, _ *http.Request) http.ResponseWriter {
+	e := &endingWriter{ResponseWriter: w, f: f, done: make(chan struct{})}
+	f.mu.Lock()
+	f.inflight[e] = struct{}{}
+	f.mu.Unlock()
+	return e
 }
 
+// end is deferred by the handlers: a request that got no answer by then was abandoned by the client.
 func (e *endingWriter) end() {
+	e.finish(false)
+}
+
+func (e *endingWriter) finish(answered bool) {
 	e.once.Do(func() {
 		e.f.mu.Lock()
-		e.f.inflight--
+		delete(e.f.inflight, e)
 		e.f.mu.Unlock()
+		e.answered = answered
+		close(e.done)
 	})
 }
 
 func (e *endingWriter) WriteHeader(code int) {
-	e.end()
+	e.finish(true)
 	e.ResponseWriter.WriteHeader(code)
 }
 
 func (e *endingWriter) Write(b []byte) (int, error) {
-	e.end()
+	e.finish(true)
 	return e.ResponseWriter.Write(b)
 }
 
 func (e *endingWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	e.end()
+	e.finish(true)
 	return http.NewResponseController(e.ResponseWriter).Hijack()
+}
+
+// checkNothingUnderWay records a violation when the launch finish arrives while the client still
+// waits for an item request or a log batch. A request the client gave up on (canceled) may still be
+// in its handler for a moment, until the server notices: it ends without an answer, which is fine.
+func (f *fakeRP) checkNothingUnderWay() {
+	f.mu.Lock()
+	under := make([]*endingWriter, 0, len(f.inflight))
+	for e := range f.inflight {
+		under = append(under, e)
+	}
+	f.mu.Unlock()
+	violated := 0
+	for _, e := range under {
+		select {
+		case <-e.done:
+			if e.answered {
+				violated++
+			}
+		case <-time.After(time.Second):
+			violated++
+		}
+	}
+	if violated > 0 {
+		f.mu.Lock()
+		f.violations = append(
+			f.violations,
+			fmt.Sprintf("launch finish with %d requests under way", violated),
+		)
+		f.mu.Unlock()
+	}
 }
 
 func (f *fakeRP) client(t *testing.T, opts ...Option) *ReportingClient {

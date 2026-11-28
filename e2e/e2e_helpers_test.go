@@ -515,3 +515,21 @@ func (e *env) logs(t *testing.T, launchID int64, want int) []logEntry {
 
 	return logs
 }
+
+// data downloads the content of an attachment.
+func (e *env) data(t *testing.T, id string) string {
+	t.Helper()
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet,
+		strings.TrimRight(e.cfg.Host, "/")+"/api/v1/data/"+e.cfg.Project+"/"+id, nil)
+	require.NoError(t, err)
+	req.Header.Set("Authorization", "Bearer "+e.cfg.ApiKey)
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode, "GET data %s: %s", id, body)
+
+	return string(body)
+}

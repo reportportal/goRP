@@ -613,7 +613,11 @@ if errors.Is(err, gorp.ErrLaunchNotFinished) {
 - After 3 requests in a row get no answer or a 5xx, the session stops reporting (`gorp.ErrBreakerOpen`,
   `WithBreakerThreshold`); `Launch.Abort` then finishes the launch once the server answers again.
   `Launch.AbortItems` is `Abort` without the launch finish, for an owner that finishes the launch
-  itself with a time budget of its own.
+  itself with a time budget of its own. Both go on with the next open item when an item finish gets
+  no answer or a 5xx, and give up after 3 such failures in a row (the breaker threshold) or when ctx
+  ends; otherwise `Abort` always sends the launch finish.
+- A log whose attachment can't be read is not sent and is reported; the other logs of its batch are.
+  Logs with the same attachment name go in separate requests, so each keeps its own file.
 - `AttachLaunch(uuid)` reports into a launch started elsewhere and never finishes it; `Launch.Item(uuid)`
   is a handle of an item started by another process.
 - Names, `uniqueId`, descriptions and attributes are shortened to the server limits below

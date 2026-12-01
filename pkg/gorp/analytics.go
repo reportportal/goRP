@@ -25,10 +25,10 @@ import (
 const AnalyticsDisableEnv = "AGENT_NO_ANALYTICS"
 
 // The Google Analytics 4 stream of the ReportPortal clients. The measurement ID is the one of the Java
-// and Python clients. While the API secret is empty, nothing is sent.
+// and Python clients; the API secret is the one created for the Go clients ("Go agents").
 const (
 	analyticsMeasurementID = "G-WP57RSG8XL"
-	analyticsAPISecret     = ""
+	analyticsAPISecret     = "sGJdE8MnQ2e2PIYqcWxAZw"
 	analyticsEndpoint      = "https://www.google-analytics.com/mp/collect"
 )
 

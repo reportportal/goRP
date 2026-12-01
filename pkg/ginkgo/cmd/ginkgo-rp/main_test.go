@@ -22,6 +22,12 @@ import (
 	"github.com/reportportal/goRP/v5/pkg/openapi"
 )
 
+// TestMain turns the usage analytics off: no test may reach Google Analytics.
+func TestMain(m *testing.M) {
+	_ = os.Setenv(gorp.AnalyticsDisableEnv, "1")
+	os.Exit(m.Run())
+}
+
 func TestBuildGinkgoArgs(t *testing.T) {
 	skip := []string{"./rpagent"}
 	cases := []struct {

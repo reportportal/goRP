@@ -74,6 +74,11 @@ Ginkgo `Label(...)` values (other than the `rp.*` control labels) are reported a
 
 Add `reportportal.properties` to `.gitignore` — it contains your API key.
 
+The launch carries the system attributes `agent` (`ginkgo-rp|<version>`), `os`, `go` and `skippedIssue`. Like the
+other ReportPortal agents, `ginkgo-rp` sends one anonymous usage event to Google Analytics per run when it starts the
+launch (client and agent names and versions, the Go version; the parallel workers send none); set
+`AGENT_NO_ANALYTICS` to any value to turn it off.
+
 ## Running Tests
 
 > **`ginkgo-rp` covers test execution only.** It is not a full replacement for the Ginkgo CLI.

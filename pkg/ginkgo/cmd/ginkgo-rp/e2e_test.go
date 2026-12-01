@@ -1055,6 +1055,22 @@ func TestWrapperMarksSkipsThatNeedNoInvestigationAsNotIssue(t *testing.T) {
 					tc.attrWant,
 				)
 			}
+			// the agent, which the usage analytics event of the launch start reports too
+			agents := 0
+			for _, a := range rp.launchAttrs {
+				if a.Key == "agent" {
+					agents++
+					if !a.System || !strings.HasPrefix(a.Value, "ginkgo-rp|") {
+						t.Errorf(
+							"launch attribute agent = %+v, want a system attribute ginkgo-rp|<version>",
+							a,
+						)
+					}
+				}
+			}
+			if agents != 1 {
+				t.Errorf("%d agent launch attributes, want 1: %+v", agents, rp.launchAttrs)
+			}
 		})
 	}
 }

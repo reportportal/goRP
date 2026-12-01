@@ -803,6 +803,11 @@ func createRPLaunchAndSaveState(
 		Value:  strconv.FormatBool(config.SkippedIssue),
 		System: ptr(true),
 	})
+	// The system attributes of the agent and its environment (agent, os, go), as the Java agents
+	// and gorp send them. The session's StartLaunch sends its one usage analytics event with this
+	// agent; the workers attach to the launch and send none.
+	launchRQ.Attributes = append(launchRQ.Attributes,
+		gorp.SystemAttributes(agentName, strings.TrimPrefix(buildVersion(), "v"))...)
 
 	fmt.Printf("  Launch Configuration:\n")
 	fmt.Printf("    - Name:    %s\n", config.LaunchName)
@@ -1190,24 +1195,36 @@ func finishSuitesFromResults(
 	fmt.Printf("\n")
 }
 
-func showVersion() {
-	modulePath := "github.com/reportportal/goRP/pkg/ginkgo"
-	moduleVersion := Version
+// agentModulePath is the module of the agent.
+const agentModulePath = "github.com/reportportal/goRP/pkg/ginkgo"
 
+// agentName identifies the agent in the "agent" system attribute of its launches (agentName|version),
+// which the usage analytics event of the launch start reports as well.
+const agentName = "ginkgo-rp"
+
+// buildVersion is the version of the agent module in the build information, or Version without one.
+func buildVersion() string {
+	moduleVersion := Version
 	if info, ok := debug.ReadBuildInfo(); ok {
-		if info.Main.Path == modulePath && info.Main.Version != "(devel)" &&
+		if info.Main.Path == agentModulePath && info.Main.Version != "(devel)" &&
 			info.Main.Version != "" {
 			moduleVersion = info.Main.Version
 		}
 		if moduleVersion == Version {
 			for _, dep := range info.Deps {
-				if dep.Path == modulePath {
+				if dep.Path == agentModulePath {
 					moduleVersion = dep.Version
 					break
 				}
 			}
 		}
 	}
+	return moduleVersion
+}
+
+func showVersion() {
+	modulePath := agentModulePath
+	moduleVersion := buildVersion()
 	if moduleVersion == Version {
 		if v := getGitVersion(); v != "" {
 			moduleVersion = v

@@ -10,7 +10,15 @@ import (
 
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/ginkgo/v2/types"
+
+	"github.com/reportportal/goRP/v5/pkg/gorp"
 )
+
+// TestMain turns the usage analytics off: no test may reach Google Analytics.
+func TestMain(m *testing.M) {
+	_ = os.Setenv(gorp.AnalyticsDisableEnv, "1")
+	os.Exit(m.Run())
+}
 
 func TestPriorityLabelHelpers(t *testing.T) {
 	if got := Priority(3); got != "rp.priority:3" {

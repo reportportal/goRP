@@ -345,7 +345,8 @@ gorp quality-gate check --launch-uuid "$LAUNCH_UUID"
 
 ### report start-launch
 
-Start a new launch and print its UUID to stdout. Use the UUID with subsequent commands.
+Start a new launch and print its UUID to stdout. Use the UUID with subsequent commands. Like `report test2json`,
+it adds the system attributes `agent` (`gorp|<version>`), `os` and `go` to the launch.
 
 ```sh
 LAUNCH_UUID=$(gorp report start-launch --name "Nightly run" --attr "branch:main" --attr "ci")

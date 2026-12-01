@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"runtime"
 	"sync/atomic"
 	"testing"
 
@@ -129,6 +130,49 @@ func TestStartLaunchStep_WithAttributes(t *testing.T) {
 	assert.Equal(t, "launch-uuid-1", id)
 	assert.Equal(t, int32(1), starts.Load())
 	assert.Equal(t, "launch-uuid-1\n", buf.String())
+}
+
+// The launch gets the system attributes agent, os and go after the user's attributes.
+func TestStartLaunchStep_SystemAttributes(t *testing.T) {
+	t.Parallel()
+	project := "testproj"
+	var body map[string]any
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/v2/"+project+"/launch", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"id": "launch-uuid-1"})
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	var buf bytes.Buffer
+	cmd := stepCmd(&buf, []cli.Flag{
+		&cli.StringFlag{Name: "name", Value: "My Launch"},
+		&cli.StringFlag{Name: "mode", Value: "DEFAULT"},
+		&cli.StringFlag{Name: "description"},
+		&cli.StringSliceFlag{Name: "attr", Value: []string{"branch:main"}},
+	})
+	_, err := startLaunchStep(context.Background(), stepCfg(srv.URL, project), cmd)
+	require.NoError(t, err)
+
+	attrs, ok := body["attributes"].([]any)
+	require.True(t, ok, "attributes: %v", body["attributes"])
+	got := map[string]any{}
+	for _, a := range attrs {
+		m := a.(map[string]any)
+		key, _ := m["key"].(string)
+		if m["system"] == true {
+			got[key] = m["value"]
+		} else {
+			assert.Equal(t, "branch", key)
+			assert.Equal(t, "main", m["value"])
+		}
+	}
+	assert.Len(t, attrs, 4)
+	assert.Equal(t, "gorp|dev", got["agent"])
+	assert.Equal(t, runtime.GOOS+"|"+runtime.GOARCH, got["os"])
+	assert.Equal(t, runtime.Version(), got["go"])
 }
 
 // Not parallel: it replaces sendLaunchStartEvent, which the parallel tests run only after it.

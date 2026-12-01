@@ -52,7 +52,7 @@ Suites are test items with `--type SUITE`. Child items use `--parent-uuid`.
 
 ## 1. start-launch
 
-Start a new launch. Prints the launch UUID to stdout.
+Start a new launch. Prints the launch UUID to stdout. The launch also gets the system attributes `agent` (`gorp|<version>`), `os` and `go`.
 
 ```sh
 LAUNCH_UUID=$(gorp report start-launch \

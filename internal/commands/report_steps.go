@@ -148,9 +148,11 @@ func startLaunchStep(ctx context.Context, cfg *clientConfig, cmd *cli.Command) (
 	if desc := cmd.String("description"); desc != "" {
 		rq.Description = openapi.PtrString(desc)
 	}
-	if attrs := parseAttributes(cmd.StringSlice("attr")); len(attrs) > 0 {
-		rq.Attributes = attrs
-	}
+	// the user's attributes, then the system ones (agent, os, go), as report test2json and the Java agents send
+	rq.Attributes = append(
+		parseAttributes(cmd.StringSlice("attr")),
+		gorppkg.SystemAttributes(agentName, agentVersion(cmd))...,
+	)
 
 	rs, err := client.StartLaunch(ctx, rq)
 	if err != nil {

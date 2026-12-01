@@ -17,12 +17,7 @@ import (
 
 // resetContainerCache forgets the per-process L1 cache, so a test can act as a fresh
 // worker process that only sees the shared files.
-func resetContainerCache() {
-	inMemoryContainerCache.Range(func(k, _ any) bool {
-		inMemoryContainerCache.Delete(k)
-		return true
-	})
-}
+func resetContainerCache() { ResetContainerCache() }
 
 func isolatedTemp(t *testing.T) {
 	t.Helper()

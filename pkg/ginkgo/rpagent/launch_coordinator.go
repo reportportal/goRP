@@ -29,6 +29,15 @@ const (
 // inMemoryContainerCache is a per-process L1 cache to avoid redundant file reads.
 var inMemoryContainerCache sync.Map
 
+// ResetContainerCache forgets the per-process container cache. It exists for tests, which
+// act as a fresh process that only sees the shared files; the agent never calls it.
+func ResetContainerCache() {
+	inMemoryContainerCache.Range(func(k, _ any) bool {
+		inMemoryContainerCache.Delete(k)
+		return true
+	})
+}
+
 // AgentState is written by the wrapper process and read by every Ginkgo worker.
 type AgentState struct {
 	Endpoint   string `json:"endpoint"`

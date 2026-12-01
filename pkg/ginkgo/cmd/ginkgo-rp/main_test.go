@@ -417,6 +417,8 @@ func TestOverallResult(t *testing.T) {
 func TestCleanupRemovesExactlyOneSessionsFiles(t *testing.T) {
 	tmp := t.TempDir()
 	t.Setenv("TMPDIR", tmp)
+	rpagent.ResetContainerCache() // a repeated run (-count=2) must create the cache file again
+	t.Cleanup(rpagent.ResetContainerCache)
 	const a, b = "sess-A", "sess-AB" // a is a prefix of b
 
 	touch := func(name string) {

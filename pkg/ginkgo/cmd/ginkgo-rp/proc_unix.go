@@ -59,6 +59,7 @@ var stopSelf = func() {
 // Hooks, so tests can make the check below answer for any situation.
 var (
 	getpid   = os.Getpid
+	getppid  = os.Getppid
 	getpgid  = unix.Getpgid
 	parentOf = readParent
 	getsid   = unix.Getsid
@@ -77,6 +78,8 @@ const maxAncestors = 64
 // looks at the first ancestor outside it: if it is in the wrapper's session it is that shell.
 // A parent of 0 (outside the PID namespace: `docker exec -it`), another session
 // (`ssh -t host ginkgo-rp`, a CI pty) or a pid that cannot be read means nothing can resume.
+// The wrapper's own parent comes from getppid, so the common case (an interactive shell is the
+// direct parent) needs no /proc or sysctl lookup and works on every Unix.
 func canBeResumed() bool {
 	pgrp, err := getpgid(0)
 	if err != nil {
@@ -86,9 +89,13 @@ func canBeResumed() bool {
 	if err != nil {
 		return false
 	}
-	pid := getpid()
+	self := getpid()
+	pid := self
 	for range maxAncestors {
-		ppid, err := parentOf(pid)
+		ppid, err := getppid(), error(nil)
+		if pid != self {
+			ppid, err = parentOf(pid)
+		}
 		if err != nil || ppid <= 0 {
 			return false
 		}
@@ -106,7 +113,7 @@ func canBeResumed() bool {
 }
 
 // watchJobControl keeps the terminal's job control working from ginkgo's start until the
-// wrapper ends (after ginkgo has exited, the signal to its group finds nobody, and the wrapper
+// wrapper ends (after ginkgo has exited, nothing is sent to its group any more, but the wrapper
 // still stops itself, so Ctrl-Z works during finalization too). Ginkgo is in
 // its own process group (see isolate), so the terminal's Ctrl-Z reaches only the wrapper:
 // without this, the wrapper would stop while ginkgo and the tests carried on in the

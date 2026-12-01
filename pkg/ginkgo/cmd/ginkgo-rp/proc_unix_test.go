@@ -104,18 +104,27 @@ type proc struct{ ppid, pgid, sid int }
 // fakeProcesses makes canBeResumed see the given process table, with the wrapper as pid 500.
 func fakeProcesses(t *testing.T, table map[int]proc) {
 	t.Helper()
-	oldPid, oldParent, oldPgid, oldSid := getpid, parentOf, getpgid, getsid
-	t.Cleanup(func() { getpid, parentOf, getpgid, getsid = oldPid, oldParent, oldPgid, oldSid })
+	fakeProcessesAs(t, 500, table)
+}
+
+// fakeProcessesAs is fakeProcesses with the wrapper as pid self.
+func fakeProcessesAs(t *testing.T, self int, table map[int]proc) {
+	t.Helper()
+	oldPid, oldPpid, oldParent, oldPgid, oldSid := getpid, getppid, parentOf, getpgid, getsid
+	t.Cleanup(func() {
+		getpid, getppid, parentOf, getpgid, getsid = oldPid, oldPpid, oldParent, oldPgid, oldSid
+	})
 	look := func(pid int) (proc, error) {
 		if pid == 0 {
-			pid = 500
+			pid = self
 		}
 		if p, ok := table[pid]; ok {
 			return p, nil
 		}
 		return proc{}, errors.New("no such process")
 	}
-	getpid = func() int { return 500 }
+	getpid = func() int { return self }
+	getppid = func() int { p, _ := look(self); return p.ppid }
 	parentOf = func(pid int) (int, error) { p, err := look(pid); return p.ppid, err }
 	getpgid = func(pid int) (int, error) { p, err := look(pid); return p.pgid, err }
 	getsid = func(pid int) (int, error) { p, err := look(pid); return p.sid, err }
@@ -158,9 +167,6 @@ func TestCanBeResumed(t *testing.T) {
 		{"parent outside the PID namespace (docker exec -it, ppid 0)", map[int]proc{
 			500: {0, 500, 300},
 		}, false},
-		{"the container's init (docker run -it img ginkgo-rp)", map[int]proc{
-			500: {0, 500, 300},
-		}, false},
 		{"interactive bash is the container's init (docker run -it img bash)", map[int]proc{
 			500: {1, 500, 1}, 1: {0, 1, 1},
 		}, true},
@@ -172,6 +178,40 @@ func TestCanBeResumed(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			fakeProcesses(t, tt.table)
+			if got := canBeResumed(); got != tt.want {
+				t.Errorf("canBeResumed() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// The wrapper as the container's own init (docker run -it img ginkgo-rp): its parent is 0.
+func TestCanBeResumedAsContainerInit(t *testing.T) {
+	fakeProcessesAs(t, 1, map[int]proc{1: {0, 1, 1}})
+	if canBeResumed() {
+		t.Error("canBeResumed() = true for the container's init, want false")
+	}
+}
+
+// Where no parent lookup exists (the other BSDs), the wrapper's own parent still comes from
+// getppid: a job-control shell as the direct parent is found, anything higher is not.
+func TestCanBeResumedWithoutParentLookup(t *testing.T) {
+	tests := []struct {
+		name  string
+		table map[int]proc
+		want  bool
+	}{
+		{"the job-control shell is the direct parent", map[int]proc{
+			500: {400, 500, 300}, 400: {200, 400, 300},
+		}, true},
+		{"a non-interactive sh -c in between", map[int]proc{
+			500: {450, 450, 300}, 450: {400, 450, 300}, 400: {200, 400, 300},
+		}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fakeProcesses(t, tt.table)
+			parentOf = func(int) (int, error) { return 0, errors.New("not supported") }
 			if got := canBeResumed(); got != tt.want {
 				t.Errorf("canBeResumed() = %v, want %v", got, tt.want)
 			}
@@ -315,6 +355,10 @@ func TestJobControlAfterGinkgoExitedStopsOnlyTheWrapper(t *testing.T) {
 	case <-stopped:
 	case <-time.After(10 * time.Second):
 		t.Fatal("Ctrl-Z was ignored after ginkgo had exited")
+	}
+	time.Sleep(time.Second) // long enough for a wrong forward to show
+	if s := procState(t, cmd.Process.Pid); strings.HasPrefix(s, "T") {
+		t.Fatalf("SIGTSTP was forwarded to ginkgo's old group (state %q)", s)
 	}
 	// Stop the stand-in group ourselves: a SIGCONT forwarded by mistake would resume it.
 	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGSTOP)

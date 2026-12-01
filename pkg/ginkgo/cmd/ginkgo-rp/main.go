@@ -218,8 +218,10 @@ func run() int {
 		exitCode = 1
 	} else {
 		// Ctrl-Z stays handled until the run ends, finalization included.
-		defer watchJobControl(cmd)()
+		ginkgoExited, stopWatching := watchJobControl(cmd)
+		defer stopWatching()
 		interrupted, err = waitForwardingSignals(cmd, sigs)
+		ginkgoExited() // ginkgo is reaped: its group id may be reused, so never signal it again
 		if err != nil {
 			if exitError, ok := err.(*exec.ExitError); ok {
 				exitCode = exitError.ExitCode()

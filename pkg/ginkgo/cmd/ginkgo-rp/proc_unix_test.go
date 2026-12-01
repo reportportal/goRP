@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -15,9 +16,21 @@ import (
 	"time"
 )
 
-// procState is the state letter of a process as ps reports it ("T" means stopped).
+// procState is the state letter of a process ("T" means stopped, "gone" means no such
+// process). It reads /proc where there is one, and uses ps elsewhere: busybox ps has no -o stat.
 func procState(t *testing.T, pid int) string {
 	t.Helper()
+	if data, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat"); err == nil {
+		s := string(data)
+		if i := strings.LastIndexByte(s, ')'); i >= 0 {
+			if f := strings.Fields(s[i+1:]); len(f) > 0 {
+				return f[0]
+			}
+		}
+		return "gone"
+	} else if _, statErr := os.Stat("/proc/self/stat"); statErr == nil {
+		return "gone" // /proc exists, this pid does not
+	}
 	out, err := exec.Command("ps", "-o", "stat=", "-p", strconv.Itoa(pid)).Output()
 	if err != nil {
 		return "gone"
@@ -51,12 +64,13 @@ func TestWatchJobControlPassesStopAndContinueToGinkgosGroup(t *testing.T) {
 		_ = cmd.Wait()
 	})
 
+	fakeProcesses(t, resumableTable)
 	stopped := make(chan struct{}, 4)
 	old := stopSelf
 	stopSelf = func() { stopped <- struct{}{} } // do not stop the test binary
 	t.Cleanup(func() { stopSelf = old })
 
-	stop := watchJobControl(cmd)
+	_, stop := watchJobControl(cmd)
 	defer stop()
 
 	isStopped := func(s string) bool { return strings.HasPrefix(s, "T") }
@@ -84,57 +98,82 @@ func TestWatchJobControlPassesStopAndContinueToGinkgosGroup(t *testing.T) {
 	waitForState(t, cmd.Process.Pid, isStopped, "after the second Ctrl-Z")
 }
 
-func TestCanBeResumed(t *testing.T) {
-	oldPid, oldPpid, oldSid := getpid, getppid, getsid
-	t.Cleanup(func() { getpid, getppid, getsid = oldPid, oldPpid, oldSid })
+// proc is one entry of a fake process table: parent, process group, session.
+type proc struct{ ppid, pgid, sid int }
 
-	// situation: the wrapper's pid, its parent's pid, and the session of each pid.
+// fakeProcesses makes canBeResumed see the given process table, with the wrapper as pid 500.
+func fakeProcesses(t *testing.T, table map[int]proc) {
+	t.Helper()
+	oldPid, oldParent, oldPgid, oldSid := getpid, parentOf, getpgid, getsid
+	t.Cleanup(func() { getpid, parentOf, getpgid, getsid = oldPid, oldParent, oldPgid, oldSid })
+	look := func(pid int) (proc, error) {
+		if pid == 0 {
+			pid = 500
+		}
+		if p, ok := table[pid]; ok {
+			return p, nil
+		}
+		return proc{}, errors.New("no such process")
+	}
+	getpid = func() int { return 500 }
+	parentOf = func(pid int) (int, error) { p, err := look(pid); return p.ppid, err }
+	getpgid = func(pid int) (int, error) { p, err := look(pid); return p.pgid, err }
+	getsid = func(pid int) (int, error) { p, err := look(pid); return p.sid, err }
+}
+
+// resumableTable is a process table where a job-control shell (400) sits above the wrapper.
+var resumableTable = map[int]proc{500: {400, 500, 300}, 400: {200, 400, 300}}
+
+func TestCanBeResumed(t *testing.T) {
+	// The wrapper (500) is always in process group 500 of session 300, unless said otherwise.
 	tests := []struct {
-		name       string
-		pid, ppid  int
-		sessions   map[int]int // pid -> session; 0 stands for the wrapper itself
-		sidErr     bool
-		wantResume bool
+		name  string
+		table map[int]proc
+		want  bool
 	}{
-		{"started from a job-control shell", 500, 400, map[int]int{0: 300, 400: 300}, false, true},
+		{"started from a job-control shell", map[int]proc{
+			500: {400, 500, 300}, 400: {200, 400, 300},
+		}, true},
 		{
-			"the container's init (docker run -it ... ginkgo-rp)",
-			1,
-			0,
-			map[int]int{0: 1},
-			false,
+			"parent in the same process group, shell with job control above it (sh -c a; b)",
+			map[int]proc{
+				500: {450, 450, 300}, 450: {400, 450, 300}, 400: {200, 400, 300},
+			},
+			true,
+		},
+		{
+			"parent in the same process group, nothing above in the session (ssh -t host 'cd p && ginkgo-rp')",
+			map[int]proc{
+				500: {450, 450, 300}, 450: {200, 450, 300}, 200: {1, 200, 100},
+			},
 			false,
 		},
 		{
-			"its parent is init (bash -c as the container's init)",
-			500,
-			1,
-			map[int]int{0: 1, 1: 1},
-			false,
-			false,
-		},
-		{
-			"its parent is in another session (ssh -t, a CI terminal)",
-			500,
-			400,
-			map[int]int{0: 500, 400: 300},
-			false,
+			"parent is the group's own leader whose parent is in another session (ssh -t host ginkgo-rp)",
+			map[int]proc{
+				500: {200, 500, 300}, 200: {1, 200, 100},
+			},
 			false,
 		},
-		{"the session cannot be read", 500, 400, map[int]int{}, true, false},
+		{"parent outside the PID namespace (docker exec -it, ppid 0)", map[int]proc{
+			500: {0, 500, 300},
+		}, false},
+		{"the container's init (docker run -it img ginkgo-rp)", map[int]proc{
+			500: {0, 500, 300},
+		}, false},
+		{"interactive bash is the container's init (docker run -it img bash)", map[int]proc{
+			500: {1, 500, 1}, 1: {0, 1, 1},
+		}, true},
+		{"the parent cannot be read", map[int]proc{500: {400, 500, 300}}, false},
+		{"the walk ends at a process with no parent", map[int]proc{
+			500: {450, 450, 300}, 450: {0, 450, 300},
+		}, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			getpid = func() int { return tt.pid }
-			getppid = func() int { return tt.ppid }
-			getsid = func(pid int) (int, error) {
-				if sid, ok := tt.sessions[pid]; ok && !tt.sidErr {
-					return sid, nil
-				}
-				return 0, errors.New("no such process")
-			}
-			if got := canBeResumed(); got != tt.wantResume {
-				t.Errorf("canBeResumed() = %v, want %v", got, tt.wantResume)
+			fakeProcesses(t, tt.table)
+			if got := canBeResumed(); got != tt.want {
+				t.Errorf("canBeResumed() = %v, want %v", got, tt.want)
 			}
 		})
 	}
@@ -143,16 +182,21 @@ func TestCanBeResumed(t *testing.T) {
 // TestJobControlHelperProcess is not a test: the tests below run it as a separate process.
 // It plays the wrapper, with the real stopSelf, and a long-running child as ginkgo.
 func TestJobControlHelperProcess(t *testing.T) {
-	if os.Getenv("GINKGO_RP_JOBCONTROL_HELPER") != "1" {
+	mode := os.Getenv("GINKGO_RP_JOBCONTROL_HELPER")
+	if mode == "" {
 		t.Skip("helper process for the job-control tests")
 	}
+	if mode == "resumable" {
+		// Pretend a job-control shell is above the wrapper; the stop itself stays real.
+		fakeProcesses(t, resumableTable)
+	} // "real": the real process tree decides
 	cmd := exec.Command("sleep", "120")
 	isolate(cmd)
 	if err := cmd.Start(); err != nil {
 		fmt.Println("error:", err)
 		os.Exit(2)
 	}
-	stop := watchJobControl(cmd)
+	_, stop := watchJobControl(cmd)
 	defer stop()
 	fmt.Printf("ready sleep=%d\n", cmd.Process.Pid)
 	select {} // until the test kills this process
@@ -163,7 +207,11 @@ func TestJobControlHelperProcess(t *testing.T) {
 func startJobControlHelper(t *testing.T, newSession bool) (helper, child int) {
 	t.Helper()
 	cmd := exec.Command(os.Args[0], "-test.run=^TestJobControlHelperProcess$")
-	cmd.Env = append(os.Environ(), "GINKGO_RP_JOBCONTROL_HELPER=1")
+	mode := "resumable"
+	if newSession {
+		mode = "real"
+	}
+	cmd.Env = append(os.Environ(), "GINKGO_RP_JOBCONTROL_HELPER="+mode)
 	if newSession {
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	}
@@ -240,25 +288,70 @@ func TestJobControlDoesNothingWhereNothingCanResume(t *testing.T) {
 	}
 }
 
-// After ginkgo has exited, Ctrl-Z must still stop the wrapper (the run is being finalized): the
-// signal to ginkgo's group finds nobody, and the wrapper itself still stops.
-func TestJobControlStillStopsTheWrapperAfterGinkgoExited(t *testing.T) {
-	cmd := exec.Command("true")
+// After ginkgo has exited, Ctrl-Z must still stop the wrapper (the run is being finalized), but
+// nothing may be sent to ginkgo's old group id: it may belong to an unrelated group by now.
+// A live group stands in for that reused id.
+func TestJobControlAfterGinkgoExitedStopsOnlyTheWrapper(t *testing.T) {
+	cmd := exec.Command("sleep", "120")
 	isolate(cmd)
-	if err := cmd.Run(); err != nil {
+	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	stopped := make(chan struct{}, 1)
+	t.Cleanup(func() {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		_ = cmd.Wait()
+	})
+	fakeProcesses(t, resumableTable)
+	stopped := make(chan struct{}, 2)
 	old := stopSelf
 	stopSelf = func() { stopped <- struct{}{} }
 	t.Cleanup(func() { stopSelf = old })
 
-	stop := watchJobControl(cmd)
+	ginkgoExited, stop := watchJobControl(cmd)
 	defer stop()
+	ginkgoExited()
 	_ = syscall.Kill(os.Getpid(), syscall.SIGTSTP)
 	select {
 	case <-stopped:
 	case <-time.After(10 * time.Second):
 		t.Fatal("Ctrl-Z was ignored after ginkgo had exited")
+	}
+	// Stop the stand-in group ourselves: a SIGCONT forwarded by mistake would resume it.
+	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGSTOP)
+	waitForState(
+		t,
+		cmd.Process.Pid,
+		func(s string) bool { return strings.HasPrefix(s, "T") },
+		"stand-in stopped",
+	)
+	_ = syscall.Kill(os.Getpid(), syscall.SIGCONT)
+	time.Sleep(time.Second) // long enough for a wrong forward to show
+	if s := procState(t, cmd.Process.Pid); !strings.HasPrefix(s, "T") {
+		t.Errorf("SIGCONT was forwarded to ginkgo's old group (state %q)", s)
+	}
+}
+
+// The real parent lookup agrees with the kernel, and says so for a child too.
+func TestReadParent(t *testing.T) {
+	if _, err := readParent(
+		os.Getpid(),
+	); err != nil && runtime.GOOS != "linux" &&
+		runtime.GOOS != "darwin" {
+		t.Skip("reading a parent pid is not supported on " + runtime.GOOS)
+	}
+	got, err := readParent(os.Getpid())
+	if err != nil || got != os.Getppid() {
+		t.Fatalf("readParent(self) = %d, %v; want %d", got, err, os.Getppid())
+	}
+	cmd := exec.Command("sleep", "30")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	if got, err := readParent(cmd.Process.Pid); err != nil || got != os.Getpid() {
+		t.Fatalf("readParent(child) = %d, %v; want %d", got, err, os.Getpid())
+	}
+	if _, err := readParent(1 << 22); err == nil {
+		t.Fatal("readParent of a missing pid returned no error")
 	}
 }

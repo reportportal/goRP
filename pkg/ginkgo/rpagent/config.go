@@ -6,6 +6,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // Config holds ReportPortal agent configuration.
@@ -153,11 +154,18 @@ func finalizeConfig(config *Config) (*Config, error) {
 	return config, nil
 }
 
+// warnedBooleans remembers which unreadable settings were already reported.
+var warnedBooleans sync.Map
+
 // parseBool reads a true/false setting into dst. An unreadable value is ignored with a warning,
 // so a typo does not silently change what the user asked for.
 func parseBool(name, value string, dst *bool) {
 	b, err := strconv.ParseBool(value)
 	if err != nil {
+		// LoadRPConfig runs many times per run: say it once per setting and value.
+		if _, seen := warnedBooleans.LoadOrStore(name+"="+value, true); seen {
+			return
+		}
 		fmt.Fprintf(
 			os.Stderr,
 			"WARNING: ignoring %s=%q (want true or false); keeping %t\n",

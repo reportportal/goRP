@@ -192,8 +192,14 @@ func captureStderr(t *testing.T, fn func()) string {
 	return <-done
 }
 
+func resetBooleanWarnings() {
+	warnedBooleans.Range(func(k, _ any) bool { warnedBooleans.Delete(k); return true })
+}
+
 func TestConfigWarnsAboutUnreadableBooleans(t *testing.T) {
 	clearRPEnv(t)
+	resetBooleanWarnings() // each setting is reported once per process
+	t.Cleanup(resetBooleanWarnings)
 	body := "rp.endpoint=http://e\nrp.project=p\nrp.api.key=k\nrp.skipped.issue=maybe\nrp.debug=sometimes\n"
 	f := filepath.Join(t.TempDir(), "reportportal.properties")
 	if err := os.WriteFile(f, []byte(body), 0o600); err != nil {
@@ -211,6 +217,11 @@ func TestConfigWarnsAboutUnreadableBooleans(t *testing.T) {
 			"an unreadable value must keep the default (skipped.issue true, debug false): %+v",
 			c,
 		)
+	}
+
+	// The same typo, loaded again, is not repeated.
+	if again := captureStderr(t, func() { _, _ = LoadConfig(f) }); again != "" {
+		t.Errorf("the warning was repeated:\n%s", again)
 	}
 
 	t.Setenv("RP_SKIPPED_ISSUE", "nope")

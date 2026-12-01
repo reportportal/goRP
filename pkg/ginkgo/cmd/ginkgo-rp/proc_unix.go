@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"sync/atomic"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -57,29 +58,51 @@ var stopSelf = func() {
 
 // Hooks, so tests can make the check below answer for any situation.
 var (
-	getpid  = os.Getpid
-	getppid = os.Getppid
-	getsid  = unix.Getsid
+	getpid   = os.Getpid
+	getpgid  = unix.Getpgid
+	parentOf = readParent
+	getsid   = unix.Getsid
 )
 
-// canBeResumed reports whether something above the wrapper can resume it after it has
-// stopped: a shell with job control that will send SIGCONT on `fg` or `bg`. Where nothing
-// can, stopping would freeze the run for good. That is the case when the wrapper is process 1
-// (`docker run -it … ginkgo-rp`), when its parent is process 1 (a non-interactive shell as
-// the container's init), and when its parent is in another session (`ssh -t host ginkgo-rp`,
-// a CI pseudo-terminal): its process group is then orphaned. Without this code the kernel
-// discards Ctrl-Z for an orphaned group, so the right answer there is to do nothing.
+// maxAncestors bounds the walk in canBeResumed.
+const maxAncestors = 64
+
+// canBeResumed reports whether a shell with job control can resume the wrapper after it has
+// stopped (the SIGCONT of `fg` or `bg`). Where nothing can, stopping would freeze the run
+// for good, and the kernel itself discards Ctrl-Z for such an orphaned process group.
+//
+// The kernel's rule: a group can be resumed only if some member has a parent in the same
+// session but in another process group. That is a job-control shell. This walks up from the
+// wrapper while the ancestors share its process group (a non-interactive `sh -c` does), and
+// looks at the first ancestor outside it: if it is in the wrapper's session it is that shell.
+// A parent of 0 (outside the PID namespace: `docker exec -it`), another session
+// (`ssh -t host ginkgo-rp`, a CI pty) or a pid that cannot be read means nothing can resume.
 func canBeResumed() bool {
-	pid, ppid := getpid(), getppid()
-	if pid == 1 || ppid == 1 {
-		return false
-	}
-	mine, err := getsid(0)
+	pgrp, err := getpgid(0)
 	if err != nil {
 		return false
 	}
-	parents, err := getsid(ppid)
-	return err == nil && mine == parents
+	sid, err := getsid(0)
+	if err != nil {
+		return false
+	}
+	pid := getpid()
+	for range maxAncestors {
+		ppid, err := parentOf(pid)
+		if err != nil || ppid <= 0 {
+			return false
+		}
+		pg, err := getpgid(ppid)
+		if err != nil {
+			return false
+		}
+		if pg != pgrp {
+			s, err := getsid(ppid)
+			return err == nil && s == sid
+		}
+		pid = ppid
+	}
+	return false
 }
 
 // watchJobControl keeps the terminal's job control working from ginkgo's start until the
@@ -90,8 +113,11 @@ func canBeResumed() bool {
 // background, and `fg`/`bg` would resume nothing. Instead, Ctrl-Z is passed on to ginkgo's
 // group, the wrapper stops itself, and the SIGCONT of `fg`/`bg` is passed on as well.
 // Where the wrapper cannot be resumed (see canBeResumed) Ctrl-Z is left alone.
-// The returned function stops watching.
-func watchJobControl(cmd *exec.Cmd) (stop func()) {
+// Once ginkgo has exited and been reaped, call ginkgoExited: its group id may then belong to
+// an unrelated group, so nothing is sent there any more (the wrapper itself still stops).
+// The returned stop function stops watching.
+func watchJobControl(cmd *exec.Cmd) (ginkgoExited, stop func()) {
+	var exited atomic.Bool
 	ch := make(chan os.Signal, 4)
 	signal.Notify(ch, syscall.SIGTSTP, syscall.SIGCONT)
 	quit := make(chan struct{})
@@ -108,15 +134,19 @@ func watchJobControl(cmd *exec.Cmd) (stop func()) {
 					if !canBeResumed() {
 						continue
 					}
-					_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTSTP)
+					if !exited.Load() {
+						_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTSTP)
+					}
 					stopSelf()
 				case syscall.SIGCONT:
-					_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGCONT)
+					if !exited.Load() {
+						_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGCONT)
+					}
 				}
 			}
 		}
 	}()
-	return func() {
+	return func() { exited.Store(true) }, func() {
 		close(quit)
 		<-done
 		signal.Stop(ch)

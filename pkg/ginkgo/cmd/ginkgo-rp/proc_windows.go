@@ -17,4 +17,4 @@ func forwardSignal(cmd *exec.Cmd, _ os.Signal) { _ = cmd.Process.Kill() }
 func killGroup(cmd *exec.Cmd) { _ = cmd.Process.Kill() }
 
 // Windows has no job control to keep working.
-func watchJobControl(*exec.Cmd) (stop func()) { return func() {} }
+func watchJobControl(*exec.Cmd) (ginkgoExited, stop func()) { return func() {}, func() {} }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -128,6 +129,43 @@ func TestStartLaunchStep_WithAttributes(t *testing.T) {
 	assert.Equal(t, "launch-uuid-1", id)
 	assert.Equal(t, int32(1), starts.Load())
 	assert.Equal(t, "launch-uuid-1\n", buf.String())
+}
+
+// Not parallel: it replaces sendLaunchStartEvent, which the parallel tests run only after it.
+func TestStartLaunchStep_SendsAnalyticsEvent(t *testing.T) {
+	type event struct{ agentName, agentVersion string }
+	var events []event
+	orig := sendLaunchStartEvent
+	t.Cleanup(func() { sendLaunchStartEvent = orig })
+	sendLaunchStartEvent = func(_ context.Context, agentName, agentVersion string) error {
+		events = append(events, event{agentName, agentVersion})
+		return errors.New("not sent") // only logged
+	}
+
+	project := "testproj"
+	srv, _, _, _, _, _ := stepsMockServer(t, project)
+	var buf bytes.Buffer
+	cmd := stepCmd(&buf, []cli.Flag{
+		&cli.StringFlag{Name: "name", Value: "My Launch"},
+		&cli.StringFlag{Name: "mode", Value: "DEFAULT"},
+		&cli.StringFlag{Name: "description"},
+		&cli.StringSliceFlag{Name: "attr"},
+	})
+	cmd.Version = "1.2.3 (2026-12-01)"
+
+	id, err := startLaunchStep(context.Background(), stepCfg(srv.URL, project), cmd)
+	require.NoError(t, err)
+	assert.Equal(t, "launch-uuid-1", id)
+	assert.Equal(t, []event{{"gorp", "1.2.3"}}, events)
+
+	// no event for a launch that was not started
+	failing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	t.Cleanup(failing.Close)
+	_, err = startLaunchStep(context.Background(), stepCfg(failing.URL, project), cmd)
+	require.Error(t, err)
+	assert.Len(t, events, 1)
 }
 
 // ---------------------------------------------------------------------------

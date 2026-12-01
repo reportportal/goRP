@@ -33,6 +33,8 @@ Global flags (set on the root `gorp` command, before the subcommand):
 
 `--uuid`/`GORP_UUID` still work but log a deprecation warning — prefer `--api-key`/`GORP_API_KEY`.
 
+`start-launch`, `test2json` and the library's `Session.StartLaunch` send one anonymous usage event to Google Analytics per launch start; set `AGENT_NO_ANALYTICS` (any value) or use `gorp.WithoutAnalytics()` to turn it off.
+
 ## Reporting Lifecycle
 
 ```mermaid

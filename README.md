@@ -254,6 +254,11 @@ so ReportPortal counts every test case once: a test with subtests is not counted
 `t.Skip` are reported as `SKIPPED`. The launch carries the system attributes `agent` (`gorp|<version>`), `os`, `go`
 and `skippedIssue`. With `--print-launch-uuid`, the launch link is printed too, as `ReportPortal Launch: <url>`.
 
+**Usage analytics.** Like the other ReportPortal clients, `report test2json` and `report start-launch` send one
+anonymous event to Google Analytics when they start a launch (client and agent names and versions, the Go version,
+a random ID kept in `~/.rp/rp.properties`; nothing about your server, project or tests); set `AGENT_NO_ANALYTICS`
+to any value to turn it off.
+
 The launch finishes as `FAILED` if any test or package failed, otherwise `PASSED`. If the run is interrupted
 (Ctrl-C, `SIGTERM`) or the input stream breaks midway, items that are still running are finished as `INTERRUPTED`,
 followed by the launch, so nothing is left `IN_PROGRESS`. A second Ctrl-C terminates immediately.
@@ -622,6 +627,9 @@ if errors.Is(err, gorp.ErrLaunchNotFinished) {
   is a handle of an item started by another process.
 - Names, `uniqueId`, descriptions and attributes are shortened to the server limits below
   (`WithoutTruncation` turns it off). The session adds no retries: pass `gorp.WithRetry` to the client.
+- `StartLaunch` sends one anonymous usage event to Google Analytics (client and agent names and versions from the
+  `agent` system attribute, the Go version); `WithoutAnalytics()` or the `AGENT_NO_ANALYTICS` environment variable
+  turns it off. `ReportingClient` sends none.
 
 ### Server limits
 
@@ -788,6 +796,7 @@ typed values and report an unknown value with an error wrapping `gorp.ErrUnknown
 | `MERGE_LAUNCH_FILTER` | `--filter` | Raw filter for launch merge |
 | `MERGE_LAUNCH_NAME` | `--name` | Result launch name for merge |
 | `MERGE_TYPE` | `--type` | Merge strategy (`DEEP` or `BASIC`) |
+| `AGENT_NO_ANALYTICS` | | Any value turns off the anonymous usage event sent on a launch start (see [report test2json](#report-test2json)) |
 
 ---
 

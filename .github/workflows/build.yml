@@ -63,6 +63,9 @@ jobs:
         run: go vet ./...
       - name: Test
         run: go test -race -cover ./...
+        env:
+          # no usage analytics from CI runs
+          AGENT_NO_ANALYTICS: '1'
       # pkg/ginkgo is a separate Go module. Its tests start worker processes and use
       # TMPDIR, so they are not run on Windows yet.
       - name: Build (pkg/ginkgo)
@@ -74,8 +77,14 @@ jobs:
       - name: Test (pkg/ginkgo)
         if: runner.os != 'Windows'
         run: task ginkgo:test
+        env:
+          # no usage analytics from CI runs
+          AGENT_NO_ANALYTICS: '1'
       # pkg/ginkgo requires a released goRP, so the steps above never compile it against the
       # code in this repository. This one does, through a temporary go.work.
       - name: Build and test (pkg/ginkgo) against this repository's pkg/gorp
         if: runner.os != 'Windows'
         run: task ginkgo:workspace
+        env:
+          # no usage analytics from CI runs
+          AGENT_NO_ANALYTICS: '1'

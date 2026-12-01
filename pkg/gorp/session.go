@@ -43,6 +43,8 @@ type sessionOptions struct {
 	breakerThreshold int
 	logBatching      LogBatcherOptions
 	noTruncation     bool
+	// analytics sends the usage event of StartLaunch; nil with WithoutAnalytics
+	analytics *analyticsSender
 }
 
 // WithErrorHandler sets a function that is called once for every reporting error, when it happens,
@@ -79,6 +81,14 @@ func WithoutTruncation() SessionOption {
 	}
 }
 
+// WithoutAnalytics turns off the anonymous usage event that StartLaunch sends, see
+// [SendLaunchStartEvent]. The environment variable AGENT_NO_ANALYTICS turns it off as well.
+func WithoutAnalytics() SessionOption {
+	return func(o *sessionOptions) {
+		o.analytics = nil
+	}
+}
+
 // Session reports one launch: it sends the starts, finishes and logs of its items in the order they
 // were made, in the background, and keeps the reporting from failing or slowing down the tests.
 //
@@ -100,6 +110,9 @@ func WithoutTruncation() SessionOption {
 //   - Limits: names, uniqueId, descriptions and attributes are shortened to the limits of the server,
 //     see WithoutTruncation. The requests of the caller are not modified, except the logs, which the
 //     session owns once they are given to it.
+//   - Analytics: StartLaunch sends one anonymous usage event in the background, see
+//     [SendLaunchStartEvent] and WithoutAnalytics. Close waits for it for 3 s from the launch start at
+//     most, and not at all when it was sent already.
 //
 // A session starts its goroutines with StartLaunch or AttachLaunch and stops them in Close,
 // Launch.Finish or Launch.Abort; one of them must be called. All methods of Session, Launch and Item
@@ -128,6 +141,8 @@ type Session struct {
 	mu        sync.Mutex
 	launch    *Launch
 	launching bool
+	// analytics is the usage event of StartLaunch, nil if none is sent
+	analytics *analyticsRun
 	queue     []*sessionOp
 	// wake wakes the worker up; space is closed and replaced when the full queue gets room
 	wake  chan struct{}
@@ -154,7 +169,7 @@ type Session struct {
 
 // NewSession creates a session that reports with the client. Start or attach the launch to report.
 func NewSession(c *ReportingClient, opts ...SessionOption) *Session {
-	o := sessionOptions{breakerThreshold: defaultBreakerThreshold}
+	o := sessionOptions{breakerThreshold: defaultBreakerThreshold, analytics: defaultAnalytics()}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&o)
@@ -234,7 +249,7 @@ func (s *Session) StartLaunch(ctx context.Context, rq *openapi.StartLaunchRQ) (*
 	}
 
 	l := &Launch{s: s, uuid: rs.GetId()}
-	if err := s.begin(l); err != nil {
+	if err := s.begin(l, rq.Attributes); err != nil {
 		// the server has the launch, but nothing reports into it: the caller may finish it with the client
 		return nil, fmt.Errorf(
 			"start launch %q: the session was closed while the launch was started, launch %s is left: %w: %w",
@@ -258,7 +273,7 @@ func (s *Session) AttachLaunch(uuid string) (*Launch, error) {
 		return nil, err
 	}
 	l := &Launch{s: s, uuid: uuid, attached: true}
-	if err := s.begin(l); err != nil {
+	if err := s.begin(l, nil); err != nil {
 		return nil, err
 	}
 	return l, nil
@@ -278,9 +293,10 @@ func (s *Session) reserveLaunch() error {
 	return nil
 }
 
-// begin starts the worker and the batcher for the launch. It fails with ErrSessionClosed when Close
-// came while the launch was started: Close has returned already, so no goroutine may start.
-func (s *Session) begin(l *Launch) error {
+// begin starts the worker and the batcher for the launch, and for a launch the session started (not
+// an attached one) the usage event with the agent of its attributes. It fails with ErrSessionClosed
+// when Close came while the launch was started: Close has returned already, so no goroutine may start.
+func (s *Session) begin(l *Launch, attributes []openapi.ItemAttributesRQ) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.launching = false
@@ -294,7 +310,19 @@ func (s *Session) begin(l *Launch) error {
 	s.batcher.observe = s.observeBatch
 	s.launch = l
 	go s.work()
+	if !l.attached {
+		s.analytics = s.opts.analytics.start(agentFromAttributes(attributes))
+	}
 	return nil
+}
+
+// waitAnalytics waits for the usage event until ctx ends (see analyticsRun.wait); an ended ctx cancels
+// it at once.
+func (s *Session) waitAnalytics(ctx context.Context) {
+	s.mu.Lock()
+	run := s.analytics
+	s.mu.Unlock()
+	run.wait(ctx)
 }
 
 // started reports whether StartLaunch or AttachLaunch succeeded.
@@ -373,6 +401,7 @@ func (s *Session) flushResult(err error) error {
 // finishes the launch, see Launch.Finish. Further calls return at once.
 func (s *Session) Close(ctx context.Context) error {
 	err := s.shutdown(ctx, false)
+	s.waitAnalytics(ctx)
 	return s.result(err)
 }
 
@@ -727,6 +756,10 @@ func (l *Launch) abort(
 	s := l.s
 	// before end: a Finish that waits for the queue to drain is released by the drop
 	errs := []error{s.shutdown(ctx, true)}
+	// an abnormal end doesn't wait for the usage event
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	s.waitAnalytics(canceled)
 	if err := s.lockEnd(ctx); err != nil {
 		if finishLaunch {
 			errs = append(errs, ErrLaunchNotFinished)

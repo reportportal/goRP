@@ -46,6 +46,7 @@ A Go CLI tool (`gorp`) and library (`pkg/gorp`) for [ReportPortal](https://repor
 | `oauth2.go` | Password-grant token source, `WithPasswordOwnerGrantAuth`; a failed token request is returned as `HTTPError` |
 | `quality_gate.go` | `ParseQualityGate` from launch metadata |
 | `attributes.go` | `SystemAttributes` (agent/os/go), `SkippedIssueAttribute`, `NotIssue` |
+| `analytics.go` | Anonymous usage event on a launch start (`SendLaunchStartEvent`, Google Analytics 4; client ID in `~/.rp/rp.properties`; off with `AGENT_NO_ANALYTICS`). The API secret is the constant `analyticsAPISecret`; tests inject their own sender and never reach Google |
 | `multipart.go` | `Multipart` interface + `FileMultipart`/`ReaderMultipart` |
 | `log_batcher.go` | `LogBatcher` (flush by count, size, attachments and timer; `Sync`, `OnBatch`), `LogBatchEntry`, `LogBatchError` |
 | `session.go` | `Session`/`Launch`/`Item`: ordered asynchronous reporting of one launch (`StartLaunch`/`AttachLaunch`, `StartItem`, `Log`, `Finish`, `Flush`, `Close`, `Abort`), session errors, truncation |

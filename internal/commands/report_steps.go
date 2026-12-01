@@ -3,6 +3,7 @@ package commands
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"time"
@@ -156,8 +157,19 @@ func startLaunchStep(ctx context.Context, cfg *clientConfig, cmd *cli.Command) (
 		return "", err
 	}
 
-	return printEntryID(cmd, rs)
+	id, err := printEntryID(cmd, rs)
+	if err != nil {
+		return "", err
+	}
+	// after the UUID is printed: the event can't delay it, and the process waits for it 3 s at most
+	if err := sendLaunchStartEvent(ctx, agentName, agentVersion(cmd)); err != nil {
+		slog.Debug("the usage analytics event was not sent", "error", err)
+	}
+	return id, nil
 }
+
+// sendLaunchStartEvent sends the usage event of a launch start; a variable for the tests.
+var sendLaunchStartEvent = gorppkg.SendLaunchStartEvent
 
 func startTestStep(ctx context.Context, cfg *clientConfig, cmd *cli.Command) (string, error) {
 	client := buildReportingClient(ctx, cfg)

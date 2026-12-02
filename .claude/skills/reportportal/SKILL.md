@@ -66,7 +66,14 @@ LAUNCH_UUID=$(gorp report start-launch \
 | `--name` | `-n` | | | **Required.** Launch name |
 | `--description` | | | | Launch description |
 | `--attr` | `-a` | | | Attribute `key:value` or `value` (repeatable) |
-| `--mode` | | | `DEFAULT` | `DEFAULT` or `DEBUG` |
+| `--mode` | | | `DEFAULT` | `DEFAULT` or `DEBUG` (case-insensitive; anything else is rejected) |
+| `--rerun` | | | `false` | Rerun the latest launch with the same name |
+| `--rerun-of` | | | | UUID of the launch to rerun (implies `--rerun`) |
+
+On a rerun the printed UUID is the one of the launch being rerun (ReportPortal 5.13.5+); always use the printed UUID.
+Items are matched to the existing ones by test case ID (derived from code ref or tree position when not given);
+a matched test becomes the latest attempt, the earlier one its retry.
+No launch to rerun → 404 error.
 
 ---
 
@@ -94,11 +101,15 @@ TEST_UUID=$(gorp report start-test \
 |------|-------|-----|---------|-------------|
 | `--launch-uuid` | | `LAUNCH_UUID` | | **Required.** Launch UUID |
 | `--name` | `-n` | | | **Required.** Item name |
-| `--type` | `-t` | | `TEST` | `SUITE`, `TEST`, `STEP`, `SCENARIO`, etc. |
+| `--type` | `-t` | | `TEST` | `SUITE`, `STORY`, `TEST`, `SCENARIO`, `STEP`, `BEFORE_*`/`AFTER_*` (`CLASS`, `GROUPS`, `METHOD`, `SUITE`, `TEST`); case-insensitive, anything else is rejected |
 | `--parent-uuid` | | `PARENT_UUID` | | Parent UUID (creates child item) |
 | `--description` | | | | Description |
 | `--code-ref` | | | | Source code reference |
 | `--attr` | `-a` | | | Attribute (repeatable) |
+| `--test-case-id` | | | | Test case ID (default: derived by the server from `--code-ref`) |
+| `--param` | | | | Parameter `key=value` (repeatable; a comma separates parameters) |
+| `--retry-of` | | | | UUID of the previous attempt; the item becomes its retry. Requires `--parent-uuid` |
+| `--has-stats` | | | `true` | `--has-stats=false` (with `=`) makes a nested step, not counted in statistics |
 
 ---
 
@@ -158,12 +169,15 @@ gorp report finish-test \
 | `--launch-uuid` | | `LAUNCH_UUID` | | **Required.** Launch UUID |
 | `--item-uuid` | | `ITEM_UUID` | | **Required.** Test item UUID |
 | `--status` | | | | Optional. `PASSED`, `FAILED`, `SKIPPED`, etc. |
+| `--issue-type` | | | | Defect type locator (`pb001`, `ab001`, `si001`, `ti001`, `nd001`, custom) or `NOT_ISSUE`. Applied only to `FAILED`/`SKIPPED` items with statistics; an unknown locator leaves the item unfinished without an error |
+| `--description` | | | | Replaces the description given at start |
+| `--attr` | `-a` | | | Attribute (repeatable), added to the ones given at start |
 
 ---
 
 ## 6. finish-launch
 
-Close the launch with a final status.
+Close the launch with a final status. Prints the launch UUID, then the link to the launch in the UI on the next line.
 
 ```sh
 gorp report finish-launch \
@@ -175,6 +189,8 @@ gorp report finish-launch \
 |------|-------|-----|---------|-------------|
 | `--launch-uuid` | | `LAUNCH_UUID` | | **Required.** Launch UUID |
 | `--status` | | | | Optional. `PASSED`, `FAILED`, `STOPPED`, etc. |
+| `--description` | | | | Appended to the description given at start |
+| `--attr` | `-a` | | | Attribute (repeatable), added to the ones given at start |
 
 ---
 
@@ -238,10 +254,23 @@ go test -json ./... | gorp report test2json --quality-gate-check
 | `--launchName` | `-ln` | `LAUNCH_NAME` | `"gorp launch"` | Launch name |
 | `--reportEmptyPkg` | `-ep` | `REPORT_EMPTY_PKG` | `false` | Report packages with no test files as a launch item |
 | `--attr` | `-a` | | | Launch attribute `key:value` or `value` (repeatable) |
-| `--print-launch-uuid` | | | `false` | Print the launch UUID after reporting completes |
+| `--description` | | `LAUNCH_DESCRIPTION` | | Launch description |
+| `--mode` | | `LAUNCH_MODE` | `DEFAULT` | `DEFAULT` or `DEBUG` (case-insensitive); other values are rejected before anything is sent |
+| `--rerun` | | `LAUNCH_RERUN` | `false` | Report into the latest launch with the same name (404 from the server if there is none) |
+| `--rerun-of` | | `LAUNCH_RERUN_OF` | | UUID of the launch to rerun; implies `--rerun`. The printed UUID is the one the server returns (the original launch's, RP 5.13.5+) |
+| `--skipped-issue` | | `SKIPPED_ISSUE` | `true` | Skipped tests are "To Investigate" (`true`) or "No Defect" (`false`) |
+| `--print-launch-uuid` | | | `false` | Print the launch UUID and link after reporting completes |
 | `--quality-gate-check` | `-qgc` | `QUALITY_GATE_CHECK` | `false` | Poll the quality gate after reporting; exits **10** on non-`PASSED` status |
 | `--quality-gate-timeout` | `-qgt` | `QUALITY_GATE_TIMEOUT` | `1m` | Shared with `quality-gate check` |
 | `--quality-gate-check-interval` | `-qgci` | `QUALITY_GATE_CHECK_INTERVAL` | `3s` | Shared with `quality-gate check` |
+
+### Reported hierarchy
+
+Each package is a `SUITE`, each test a `STEP`, and each subtest (`t.Run`) a `STEP` nested under its
+parent test. ReportPortal counts executions only for `STEP` items without children, so every test case is
+counted once (a test with subtests is not counted itself). `t.Skip` tests are `SKIPPED`; they are
+"To Investigate" unless `--skipped-issue=false`. The launch gets the system attributes `agent`, `os`, `go`
+and `skippedIssue`. With `--print-launch-uuid` the launch link is printed as well (`ReportPortal Launch: <url>`).
 
 ### Go 1.27+ output handling
 
@@ -257,7 +286,7 @@ field: `"frame"` (test framing like `=== RUN`/`--- FAIL:`), `"error"` (first chu
   so older Go toolchains still work.
 
 No flags are needed to enable this — it's automatic based on whether the incoming stream has
-`OutputType` set. See `internal/commands/report.go` (`logLevelForOutputType`, `shouldMergeOutput`)
+`OutputType` set. See `internal/commands/reporter.go` (`logLevelForOutputType`, `shouldMergeOutput`)
 and `internal/commands/report_log_test.go` for the exact behavior and test fixtures.
 
 ---

@@ -236,15 +236,31 @@ go test -json ./... | gorp report test2json --quality-gate-check
 | `--file` | `-f` | `FILE` | stdin | Input file (test2json format). Reads stdin if omitted. |
 | `--launchName` | `--ln` | `LAUNCH_NAME` | `gorp launch` | Launch name in ReportPortal |
 | `--attr` | `-a` | | | Launch attribute, format `key:value` or `value`. Repeatable. |
-| `--reportEmptyPkg` | `--ep` | `REPORT_EMPTY_PKG` | `false` | Report packages with no test cases |
-| `--print-launch-uuid` | | | `false` | Print `ReportPortal Launch UUID: <uuid>` to stdout after reporting |
+| `--description` | | `LAUNCH_DESCRIPTION` | | Launch description |
+| `--mode` | | `LAUNCH_MODE` | `DEFAULT` | Launch mode: `DEFAULT` or `DEBUG` (case-insensitive). Any other value is rejected before anything is sent. |
+| `--rerun` | | `LAUNCH_RERUN` | `false` | Report into the latest launch with the same name instead of creating a new one |
+| `--rerun-of` | | `LAUNCH_RERUN_OF` | | UUID of the launch to rerun. Implies `--rerun`. |
+| `--reportEmptyPkg` | `--ep` | `REPORT_EMPTY_PKG` | `false` | Report packages with no test files |
+| `--skipped-issue` | | `SKIPPED_ISSUE` | `true` | Whether skipped tests are "To Investigate" (`true`, ReportPortal's default) or "No Defect" (`false`) |
+| `--print-launch-uuid` | | | `false` | Print `ReportPortal Launch UUID: <uuid>` and `ReportPortal Launch: <url>` to stdout after reporting |
 | `--quality-gate-check` | `--qgc` | `QUALITY_GATE_CHECK` | `false` | Poll for quality gate result after reporting; exits `10` on failure |
 | `--quality-gate-timeout` | `--qgt` | `QUALITY_GATE_TIMEOUT` | `1m` | Maximum time to wait for quality gate |
 | `--quality-gate-check-interval` | `--qgci` | `QUALITY_GATE_CHECK_INTERVAL` | `3s` | How often to poll for quality gate status |
 
+Each package is a `SUITE`. Each test is a `STEP`, and a subtest (`t.Run`) is a `STEP` nested under its parent test,
+so ReportPortal counts every test case once: a test with subtests is not counted itself. Tests skipped with
+`t.Skip` are reported as `SKIPPED`. The launch carries the system attributes `agent` (`gorp|<version>`), `os`, `go`
+and `skippedIssue`. With `--print-launch-uuid`, the launch link is printed too, as `ReportPortal Launch: <url>`.
+
 The launch finishes as `FAILED` if any test or package failed, otherwise `PASSED`. If the run is interrupted
 (Ctrl-C, `SIGTERM`) or the input stream breaks midway, items that are still running are finished as `INTERRUPTED`,
 followed by the launch, so nothing is left `IN_PROGRESS`. A second Ctrl-C terminates immediately.
+
+**Reruns.** `--rerun` reports into the latest launch with the same `--launchName`, `--rerun-of <uuid>`
+into that launch whatever its name. ReportPortal then updates the tests that are reported again, adds the new
+ones and finishes the launch with the new status. If there is no launch to rerun, the server answers 404 and the
+command fails. The printed launch UUID is always the one the server answered with: for a rerun that is the UUID
+of the original launch (ReportPortal 5.13.5 and later; older servers may return a UUID that is not the launch's).
 
 ---
 
@@ -261,7 +277,19 @@ LAUNCH_UUID=$(gorp report start-launch --name "Nightly run" --attr "branch:main"
 | `--name` | `-n` | | | **Required.** Launch name |
 | `--description` | | | | Launch description |
 | `--attr` | `-a` | | | Attribute, format `key:value` or `value`. Repeatable. |
-| `--mode` | | | `DEFAULT` | Launch mode: `DEFAULT` or `DEBUG` |
+| `--mode` | | | `DEFAULT` | Launch mode: `DEFAULT` or `DEBUG` (case-insensitive; anything else is rejected) |
+| `--rerun` | | | `false` | Rerun the latest launch with the same name instead of starting a new one |
+| `--rerun-of` | | | | UUID of the launch to rerun. Implies `--rerun`. |
+
+With `--rerun` or `--rerun-of` the command prints the UUID of the launch being rerun (ReportPortal 5.13.5 or newer), so
+the following commands report into that launch. ReportPortal matches the items to the existing ones by test case ID
+(derived from the code reference or the item's place in the tree when not given): a matched test becomes the latest
+attempt and the earlier one is kept as its retry. If there is no launch to rerun, the command
+fails with a 404 error.
+
+```sh
+LAUNCH_UUID=$(gorp report start-launch --name "Nightly run" --rerun-of "$PREVIOUS_LAUNCH_UUID")
+```
 
 ---
 
@@ -284,11 +312,27 @@ TEST_UUID=$(gorp report start-test \
 |------|-------|---------|---------|-------------|
 | `--launch-uuid` | | `LAUNCH_UUID` | | **Required.** Launch UUID |
 | `--name` | `-n` | | | **Required.** Test item name |
-| `--type` | `-t` | | `TEST` | Item type: `SUITE`, `TEST`, `STEP`, `SCENARIO`, etc. |
+| `--type` | `-t` | | `TEST` | Item type: `SUITE`, `STORY`, `TEST`, `SCENARIO`, `STEP`, `BEFORE_CLASS`, `BEFORE_GROUPS`, `BEFORE_METHOD`, `BEFORE_SUITE`, `BEFORE_TEST`, `AFTER_CLASS`, `AFTER_GROUPS`, `AFTER_METHOD`, `AFTER_SUITE`, `AFTER_TEST` (case-insensitive; anything else is rejected) |
 | `--parent-uuid` | | `PARENT_UUID` | | Parent item UUID (creates a child item) |
 | `--description` | | | | Item description |
 | `--code-ref` | | | | Source code reference |
 | `--attr` | `-a` | | | Attribute. Repeatable. |
+| `--test-case-id` | | | | Test case ID: identifies the same test across launches. By default the server derives it from `--code-ref`. |
+| `--param` | | | | Test parameter, format `key=value`. Repeatable. A comma separates several parameters, so a value can't contain one. |
+| `--retry-of` | | | | UUID of the previous attempt: reports the item as its retry. Requires `--parent-uuid`. |
+| `--has-stats` | | | `true` | Count the item in statistics. Pass `--has-stats=false` (with `=`) for a nested step. |
+
+```sh
+# Second attempt of a failed test: ReportPortal shows the first one as its retry
+RETRY_UUID=$(gorp report start-test \
+  --launch-uuid "$LAUNCH_UUID" --parent-uuid "$SUITE_UUID" \
+  --name "TestBar" --type STEP --param "browser=chrome" --retry-of "$TEST_UUID")
+
+# Nested step: shown inside the test, not counted in statistics
+STEP_UUID=$(gorp report start-test \
+  --launch-uuid "$LAUNCH_UUID" --parent-uuid "$TEST_UUID" \
+  --name "open page" --type STEP --has-stats=false)
+```
 
 ---
 
@@ -330,12 +374,24 @@ gorp report finish-test \
 | `--launch-uuid` | | `LAUNCH_UUID` | | **Required.** Launch UUID |
 | `--item-uuid` | | `ITEM_UUID` | | **Required.** Test item UUID |
 | `--status` | | | | Item status: `PASSED`, `FAILED`, `SKIPPED`, etc. |
+| `--issue-type` | | | | Defect type locator: `pb001` (product bug), `ab001` (automation bug), `si001` (system issue), `ti001` (to investigate), `nd001` (no defect), a custom locator of the project, or `NOT_ISSUE` |
+| `--description` | | | | Item description. Replaces the one given at start. |
+| `--attr` | `-a` | | | Attribute. Repeatable. Added to the ones given at start. |
+
+ReportPortal applies `--issue-type` only to `FAILED` or `SKIPPED` items that are counted in statistics and are not
+an earlier attempt of a retry. Without it such an item gets "To Investigate"; `NOT_ISSUE` leaves it without a defect.
+An unknown locator is not reported back by the command: the item is not finished and stays in progress.
+
+```sh
+gorp report finish-test \
+  --launch-uuid "$LAUNCH_UUID" --item-uuid "$TEST_UUID" --status FAILED --issue-type pb001
+```
 
 ---
 
 ### report finish-launch
 
-Finish a launch.
+Finish a launch. Prints the launch UUID and, on the next line, the link to the launch in the ReportPortal UI.
 
 ```sh
 gorp report finish-launch --launch-uuid "$LAUNCH_UUID" --status PASSED
@@ -345,6 +401,8 @@ gorp report finish-launch --launch-uuid "$LAUNCH_UUID" --status PASSED
 |------|-------|---------|---------|-------------|
 | `--launch-uuid` | | `LAUNCH_UUID` | | **Required.** Launch UUID |
 | `--status` | | | | Launch status: `PASSED`, `FAILED`, `STOPPED`, etc. |
+| `--description` | | | | Text appended to the launch description given at start |
+| `--attr` | `-a` | | | Attribute. Repeatable. Added to the ones given at start. |
 
 ---
 
@@ -574,6 +632,10 @@ matches `*oauth2.RetrieveError` with `errors.As`. The sentinels apply to it too:
 | `gorp.WithApiKeyAuth(ctx, apiKey)` | API key (user token) — recommended |
 | `gorp.WithPasswordOwnerGrantAuth(ctx, cfg, user, pass)` | OAuth2 resource-owner password grant |
 
+### Full example
+
+[`examples/showcase`](examples/showcase) reports a rich launch with the reporting client: an attribute contract, nested containers, parameters, fixtures, nested steps, every log level and attachments, retries with `retryOf`, defect types, history across builds and launch reruns (`rerunOf`). Run it against a sandbox project with `go run ./examples/showcase -build 1`.
+
 ---
 
 ## Environment Variables
@@ -586,7 +648,12 @@ matches `*oauth2.RetrieveError` with `errors.As`. The sentinels apply to it too:
 | `GORP_CONFIG` | `--config` | Configuration file to use instead of `~/.gorp` |
 | `LAUNCH_NAME` | `--launchName` | Launch name for `report test2json` |
 | `FILE` | `--file` | Input file for `report test2json` |
+| `LAUNCH_DESCRIPTION` | `--description` | Launch description for `report test2json` |
+| `LAUNCH_MODE` | `--mode` | Launch mode for `report test2json` (`DEFAULT` or `DEBUG`) |
+| `LAUNCH_RERUN` | `--rerun` | `report test2json`: rerun the latest launch with the same name |
+| `LAUNCH_RERUN_OF` | `--rerun-of` | `report test2json`: UUID of the launch to rerun |
 | `REPORT_EMPTY_PKG` | `--reportEmptyPkg` | Report packages with no tests |
+| `SKIPPED_ISSUE` | `--skipped-issue` | Skipped tests are "To Investigate" (`true`) or "No Defect" (`false`) |
 | `QUALITY_GATE_CHECK` | `--quality-gate-check` | Enable quality gate check after report |
 | `QUALITY_GATE_TIMEOUT` | `--quality-gate-timeout` | Quality gate poll timeout (e.g. `2m`) |
 | `QUALITY_GATE_CHECK_INTERVAL` | `--quality-gate-check-interval` | Quality gate poll interval (e.g. `5s`) |

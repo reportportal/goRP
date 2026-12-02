@@ -42,6 +42,7 @@ A Go CLI tool (`gorp`) and library (`pkg/gorp`) for [ReportPortal](https://repor
 | `oauth2.go` | Password-grant token source, `WithPasswordOwnerGrantAuth` |
 | `quality_gate.go` | `ParseQualityGate` from launch metadata |
 | `attributes.go` | `SystemAttributes` (agent/os/go), `SkippedIssueAttribute`, `NotIssue` |
+| `analytics.go` | Anonymous usage event on a launch start (`SendLaunchStartEvent`, Google Analytics 4; client ID in `~/.rp/rp.properties`; off with `AGENT_NO_ANALYTICS`). Sent by the CLI's `report start-launch` and `report test2json`, never by `ReportingClient`. The API secret is the constant `analyticsAPISecret`; tests set `AGENT_NO_ANALYTICS` in `TestMain` and inject their own endpoint, so they never reach Google |
 | `multipart.go` | `Multipart` interface + `FileMultipart`/`ReaderMultipart` |
 | `model_api.go`, `model_enums.go` | Hand-written request/response types, `Statuses`, `TestItemTypes`, `LaunchModes`, log levels |
 

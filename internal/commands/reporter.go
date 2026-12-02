@@ -94,6 +94,10 @@ type reporter struct {
 	// rerun reports into an existing launch: the latest one with the same name, or rerunOf if set
 	rerun   bool
 	rerunOf string
+	// agentVersion is gorp's version, sent with the usage event of the launch start
+	agentVersion string
+	// analyticsDone is closed when the usage event of the launch start was sent; nil if none was started
+	analyticsDone chan struct{}
 }
 
 // reporterOptions are the optional settings of the test2json reporter.
@@ -138,6 +142,7 @@ func newReporter(
 		mode:             opts.mode,
 		rerun:            opts.rerun || opts.rerunOf != "",
 		rerunOf:          opts.rerunOf,
+		agentVersion:     opts.agentVersion,
 	}
 	if r.mode == "" {
 		r.mode = gorppkg.LaunchModes.Default
@@ -173,6 +178,8 @@ func (r *reporter) reportEvent(ev *testEvent) error {
 }
 
 func (r *reporter) receive() error {
+	// the usage event never outlives the reporting; it is bounded by its own timeout
+	defer r.waitAnalytics()
 	prevEventTime := time.Now()
 	for ev := range r.input {
 		// start launch once
@@ -468,7 +475,28 @@ func (r *reporter) startLaunch(startTime time.Time) error {
 		return err
 	}
 	r.launchUUID = id
+	r.startAnalytics()
 	return nil
+}
+
+// startAnalytics sends the usage event of the launch start in a goroutine, so that it never delays the
+// reporting; receive waits for it before it returns. r.ctx cancels it, e.g. on Ctrl-C.
+func (r *reporter) startAnalytics() {
+	done := make(chan struct{})
+	r.analyticsDone = done
+	go func() {
+		defer close(done)
+		if err := sendLaunchStartEvent(r.ctx, agentName, r.agentVersion); err != nil {
+			slog.Debug("the usage analytics event was not sent", "error", err)
+		}
+	}()
+}
+
+// waitAnalytics waits for the usage event started by startAnalytics, if any.
+func (r *reporter) waitAnalytics() {
+	if r.analyticsDone != nil {
+		<-r.analyticsDone
+	}
 }
 
 func (r *reporter) finishLaunch(

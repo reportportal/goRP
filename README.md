@@ -231,6 +231,10 @@ go test -json ./... | gorp report test2json --print-launch-uuid
 go test -json ./... | gorp report test2json --quality-gate-check
 ```
 
+Reporting is synchronous: a pipe buffers only about 64 KiB, so with a slow or unreachable server the tests wait for
+the reporter; to fully decouple them, write the stream to a file and report it afterwards:
+`go test -json ./... > out.json; gorp report test2json -f out.json`.
+
 | Flag | Short | Env var | Default | Description |
 |------|-------|---------|---------|-------------|
 | `--file` | `-f` | `FILE` | stdin | Input file (test2json format). Reads stdin if omitted. |
@@ -252,6 +256,12 @@ so ReportPortal counts every test case once: a test with subtests is not counted
 `t.Skip` are reported as `SKIPPED`. The launch carries the system attributes `agent` (`gorp|<version>`), `os`, `go`
 and `skippedIssue`. With `--print-launch-uuid`, the launch link is printed too, as `ReportPortal Launch: <url>`.
 
+**Usage analytics.** Like the other ReportPortal clients, `report test2json` and `report start-launch` send one
+anonymous event to Google Analytics when they start a launch (client and agent names and versions, the Go version,
+a random ID kept in `~/.rp/rp.properties`; nothing about your server, project or tests); set `AGENT_NO_ANALYTICS`
+to any value to turn it off. The event is sent in the background and waited for 3 s at most; it never fails the
+command. The library's `ReportingClient` sends none; a Go program may call `gorp.SendLaunchStartEvent` itself.
+
 The launch finishes as `FAILED` if any test or package failed, otherwise `PASSED`. If the run is interrupted
 (Ctrl-C, `SIGTERM`) or the input stream breaks midway, items that are still running are finished as `INTERRUPTED`,
 followed by the launch, so nothing is left `IN_PROGRESS`. A second Ctrl-C terminates immediately.
@@ -266,7 +276,8 @@ of the original launch (ReportPortal 5.13.5 and later; older servers may return 
 
 ### report start-launch
 
-Start a new launch and print its UUID to stdout. Use the UUID with subsequent commands.
+Start a new launch and print its UUID to stdout. Use the UUID with subsequent commands. Like `report test2json`,
+it adds the system attributes `agent` (`gorp|<version>`), `os` and `go` to the launch.
 
 ```sh
 LAUNCH_UUID=$(gorp report start-launch --name "Nightly run" --attr "branch:main" --attr "ci")
@@ -596,6 +607,7 @@ all, err := client.GetAllLaunchesByFilterString(ctx, "my_project",
 | `LAUNCH_RERUN` | `--rerun` | `report test2json`: rerun the latest launch with the same name |
 | `LAUNCH_RERUN_OF` | `--rerun-of` | `report test2json`: UUID of the launch to rerun |
 | `REPORT_EMPTY_PKG` | `--reportEmptyPkg` | Report packages with no tests |
+| `AGENT_NO_ANALYTICS` | | Any value turns off the anonymous usage event sent on a launch start (see [report test2json](#report-test2json)) |
 | `SKIPPED_ISSUE` | `--skipped-issue` | Skipped tests are "To Investigate" (`true`) or "No Defect" (`false`) |
 | `QUALITY_GATE_CHECK` | `--quality-gate-check` | Enable quality gate check after report |
 | `QUALITY_GATE_TIMEOUT` | `--quality-gate-timeout` | Quality gate poll timeout (e.g. `2m`) |

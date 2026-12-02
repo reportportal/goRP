@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -262,17 +263,30 @@ func startLaunchStep(ctx context.Context, cfg *clientConfig, cmd *cli.Command) (
 	if desc := cmd.String("description"); desc != "" {
 		rq.Description = openapi.PtrString(desc)
 	}
-	if attrs := parseAttributes(cmd.StringSlice("attr")); len(attrs) > 0 {
-		rq.Attributes = attrs
-	}
+	// the user's attributes, then the system ones (agent, os, go), as report test2json and the Java agents send
+	rq.Attributes = append(
+		parseAttributes(cmd.StringSlice("attr")),
+		gorppkg.SystemAttributes(agentName, agentVersion(cmd))...,
+	)
 
 	rs, err := client.StartLaunch(ctx, rq)
 	if err != nil {
 		return "", err
 	}
 
-	return printEntryID(cmd, rs)
+	id, err := printEntryID(cmd, rs)
+	if err != nil {
+		return "", err
+	}
+	// after the UUID is printed: the event can't delay it, and the process waits for it 3 s at most
+	if err := sendLaunchStartEvent(ctx, agentName, agentVersion(cmd)); err != nil {
+		slog.Debug("the usage analytics event was not sent", "error", err)
+	}
+	return id, nil
 }
+
+// sendLaunchStartEvent sends the usage event of a launch start; a variable for the tests.
+var sendLaunchStartEvent = gorppkg.SendLaunchStartEvent
 
 func startTestStep(ctx context.Context, cfg *clientConfig, cmd *cli.Command) (string, error) {
 	if args := cmd.Args(); args != nil && args.Present() {

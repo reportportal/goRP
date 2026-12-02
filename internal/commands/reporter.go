@@ -121,6 +121,8 @@ type reporter struct {
 	reportEmpty bool
 	// skippedIssue keeps skipped tests "To Investigate" (true, ReportPortal's default) or marks them "No Defect"
 	skippedIssue bool
+	// legacyItems reports tests as before: TEST items, subtests flat under the package suite (deprecated)
+	legacyItems bool
 	// launchLink is the UI link of the finished launch, as returned by ReportPortal
 	launchLink  string
 	description string
@@ -146,12 +148,17 @@ type reporter struct {
 	// buildOutput is the compiler (or vet) output of the builds, by the ImportPath of the build. It is
 	// reported when a package fails because of that build; several packages can fail because of one.
 	buildOutput map[string][]string
+	// agentVersion is gorp's version, sent with the usage event of the launch start
+	agentVersion string
+	// analyticsDone is closed when the usage event of the launch start was sent; nil if none was started
+	analyticsDone chan struct{}
 }
 
 // reporterOptions are the optional settings of the test2json reporter.
 type reporterOptions struct {
 	reportEmpty  bool
 	skippedIssue bool
+	legacyItems  bool
 	agentVersion string
 	attributes   []string
 	description  string
@@ -203,6 +210,8 @@ func newReporter(
 		mode:         opts.mode,
 		rerun:        opts.rerun || opts.rerunOf != "",
 		rerunOf:      opts.rerunOf,
+		agentVersion: opts.agentVersion,
+		legacyItems:  opts.legacyItems,
 	}
 	if r.mode == "" {
 		r.mode = gorppkg.LaunchModes.Default
@@ -211,6 +220,11 @@ func newReporter(
 		r.existing = opts.existing
 		r.launchUUID = opts.existing.UUID
 	}
+	if opts.legacyItems {
+		slog.Warn("--legacy-test-items is deprecated and will be removed in v6: " +
+			"ReportPortal shows no statistics for TEST items")
+	}
+
 	return r
 }
 
@@ -244,6 +258,8 @@ func (r *reporter) reportEvent(ev *testEvent) error {
 }
 
 func (r *reporter) receive() error {
+	// the usage event never outlives the reporting; it is bounded by its own timeout
+	defer r.waitAnalytics()
 	// stops the flush timer of the batcher on every way out; closing twice is fine
 	defer func() { _ = r.logs.Close() }()
 
@@ -466,7 +482,24 @@ func (r *reporter) startSuite(ev *testEvent) (string, error) {
 //     the failed ones) stay counted. The same goes for the suite of the package.
 func (r *reporter) startTest(ev *testEvent) error {
 	testID := r.getTestName(ev)
-	parentTest, name := r.parentOf(ev)
+	// the test ev is a subtest of, and its name in that test
+	subtestOf, name := r.parentOf(ev)
+	// A subtest named "key=value" is a case of a table test: the pair is reported as a parameter. A
+	// subtest runs with the parameters of its parents too. The test case ID stays the full name.
+	parameters := slices.Concat(r.parameters[subtestOf], subtestParameters(name))
+	if subtestOf == "" {
+		parameters = nil // the name of a top-level test is a function name
+	}
+	r.parameters[testID] = parameters
+
+	// parentTest is the test the item is reported under
+	parentTest := subtestOf
+	itemType := gorppkg.TestItemTypes.Step
+	if r.legacyItems {
+		// as before: every test, subtests included, is a TEST under the package suite, named by its full
+		// name. No test is a container then: a test with subtests that runs again is a retry like any other.
+		parentTest, name, itemType = "", ev.Test, gorppkg.TestItemTypes.Test
+	}
 	parentID := r.tests[parentTest]
 	if parentTest == "" {
 		suiteID, found := r.suites[ev.Package]
@@ -487,13 +520,6 @@ func (r *reporter) startTest(ev *testEvent) error {
 	} else {
 		r.containers[parentTest] = true
 	}
-	// A subtest named "key=value" is a case of a table test: the pair is reported as a parameter. A
-	// subtest runs with the parameters of its parents too. The test case ID stays the full name.
-	parameters := slices.Concat(r.parameters[parentTest], subtestParameters(name))
-	if parentTest == "" {
-		parameters = nil // the name of a top-level test is a function name
-	}
-	r.parameters[testID] = parameters
 	rq := &openapi.StartTestItemRQ{
 		Name:       name,
 		StartTime:  ev.Time,
@@ -502,7 +528,7 @@ func (r *reporter) startTest(ev *testEvent) error {
 		UniqueId:   openapi.PtrString(testID),
 		CodeRef:    openapi.PtrString(testID),
 		TestCaseId: openapi.PtrString(testID),
-		Type:       string(gorppkg.TestItemTypes.Step),
+		Type:       string(itemType),
 		Retry:      openapi.PtrBool(false),
 		Parameters: parameters,
 	}
@@ -525,7 +551,7 @@ func (r *reporter) startTest(ev *testEvent) error {
 		return err
 	}
 	r.tests[testID] = id
-	r.parents[testID] = parentTest
+	r.parents[testID] = subtestOf
 	r.openItems = append(r.openItems, id)
 	return nil
 }
@@ -728,7 +754,28 @@ func (r *reporter) startLaunch(startTime time.Time) error {
 		return err
 	}
 	r.launchUUID = id
+	r.startAnalytics()
 	return nil
+}
+
+// startAnalytics sends the usage event of the launch start in a goroutine, so that it never delays the
+// reporting; receive waits for it before it returns. r.ctx cancels it, e.g. on Ctrl-C.
+func (r *reporter) startAnalytics() {
+	done := make(chan struct{})
+	r.analyticsDone = done
+	go func() {
+		defer close(done)
+		if err := sendLaunchStartEvent(r.ctx, agentName, r.agentVersion); err != nil {
+			slog.Debug("the usage analytics event was not sent", "error", err)
+		}
+	}()
+}
+
+// waitAnalytics waits for the usage event started by startAnalytics, if any.
+func (r *reporter) waitAnalytics() {
+	if r.analyticsDone != nil {
+		<-r.analyticsDone
+	}
 }
 
 func (r *reporter) finishLaunch(

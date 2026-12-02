@@ -222,6 +222,97 @@ func TestReportLaunch_TestsAreStepsAndSubtestsNest(t *testing.T) {
 	}
 }
 
+// --legacy-test-items keeps the old shape: every test, subtests included, is a TEST under the suite.
+func TestReportLaunch_LegacyTestItems(t *testing.T) {
+	t.Parallel()
+
+	rec, srv := newHierarchyServer(t, "proj")
+	file := writeEventLines(t,
+		event("run", "TestTable"),
+		event("run", "TestTable/a"),
+		event("run", "TestTable/a/deep"),
+		event("pass", "TestTable/a/deep"),
+		event("pass", "TestTable/a"),
+		event("pass", "TestTable"),
+		event("pass", ""),
+	)
+
+	cmd := reportCmd(file, "launch", false)
+	require.NoError(t, cmd.Set("legacy-test-items", "true"))
+	cfg := &clientConfig{URL: srv.URL, Project: "proj", ApiKey: "tok"}
+	_, _, err := reportLaunch(t.Context(), cfg, cmd)
+	require.NoError(t, err)
+
+	suite := rec.item(t, "example/pkg")
+	assert.Equal(t, "SUITE", suite.Body["type"])
+	for _, name := range []string{"TestTable", "TestTable/a", "TestTable/a/deep"} {
+		it := rec.item(t, name)
+		assert.Equal(t, suite.ID, it.ParentID, "%s is flat under the suite", name)
+		assert.Equal(t, "TEST", it.Body["type"], name)
+		assert.Equal(t, "example/pkg/"+name, it.Body["testCaseId"], "the identity is unchanged")
+	}
+}
+
+// A repeated run of a legacy item is a retry of its previous run. No legacy item has children, so a
+// test with subtests is a retry like any other instead of an item that is reused.
+func TestReportLaunch_LegacyTestItems_RepeatedRunsAreRetries(t *testing.T) {
+	t.Parallel()
+
+	rec, srv := newHierarchyServer(t, "proj")
+	cmd := retriesCmd(t, "count2.jsonl", true, false)
+	require.NoError(t, cmd.Set("legacy-test-items", "true"))
+	cfg := &clientConfig{URL: srv.URL, Project: "proj", ApiKey: "tok"}
+	_, _, err := reportLaunch(t.Context(), cfg, cmd)
+	require.NoError(t, err)
+
+	suite := rec.runs(retriesFlaky)
+	require.Len(t, suite, 1)
+	for _, test := range []string{
+		"/TestFlaky", "/TestStable", "/TestParallel", "/TestTable", "/TestTable/ok", "/TestTable/flaky",
+	} {
+		for _, run := range requireRetryChain(t, rec, retriesFlaky+test, 2) {
+			assert.Equal(t, suite[0].ID, run.ParentID, "%s is flat under the suite", test)
+			assert.Equal(t, "TEST", run.Body["type"], test)
+			assert.Equal(t, test[1:], run.Body["name"], "%s is named by its full name", test)
+		}
+	}
+	assert.Equal(t, "FAILED", rec.launchFinish["status"])
+}
+
+// The parameters of "key=value" subtests come from the test names, not from the shape of the items:
+// legacy items have them too, those of the tests they are subtests of included.
+func TestReportLaunch_LegacyTestItems_SubtestParameters(t *testing.T) {
+	t.Parallel()
+
+	rec, srv := newHierarchyServer(t, "proj")
+	cmd := reportCmd(filepath.Join("testdata", "params", "params.jsonl"), "launch", false)
+	require.NoError(t, cmd.Set("legacy-test-items", "true"))
+	cfg := &clientConfig{URL: srv.URL, Project: "proj", ApiKey: "tok"}
+	_, _, err := reportLaunch(t.Context(), cfg, cmd)
+	require.NoError(t, err)
+
+	const test = "example.com/params/p/TestParams"
+	suite := rec.runs("example.com/params/p")
+	require.Len(t, suite, 1)
+	for codeRef, want := range map[string][]any{
+		test:          nil,
+		test + "/n=1": {map[string]any{"key": "n", "value": "1"}},
+		test + "/cache=ram/pages=16/plain": {
+			map[string]any{"key": "cache", "value": "ram"},
+			map[string]any{"key": "pages", "value": "16"},
+		},
+		test + "/not_a_parameter": nil,
+	} {
+		runs := rec.runs(codeRef)
+		require.Len(t, runs, 1, codeRef)
+		assert.Equal(t, suite[0].ID, runs[0].ParentID, codeRef)
+		assert.Equal(t, "TEST", runs[0].Body["type"], codeRef)
+		assert.Equal(t, strings.TrimPrefix(codeRef, "example.com/params/p/"), runs[0].Body["name"])
+		params, _ := runs[0].Body["parameters"].([]any)
+		assert.Equal(t, want, params, codeRef)
+	}
+}
+
 func TestReportLaunch_SkippedTest(t *testing.T) {
 	t.Parallel()
 

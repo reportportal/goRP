@@ -33,6 +33,8 @@ Global flags (set on the root `gorp` command, before the subcommand):
 
 `--uuid`/`GORP_UUID` still work but log a deprecation warning — prefer `--api-key`/`GORP_API_KEY`.
 
+`start-launch` and `test2json` send one anonymous usage event to Google Analytics per launch start; set `AGENT_NO_ANALYTICS` (any value) to turn it off. `append` starts no launch and sends none. The library's `ReportingClient` sends none; a Go program may call `gorp.SendLaunchStartEvent` itself.
+
 ## Reporting Lifecycle
 
 ```mermaid
@@ -50,7 +52,7 @@ Suites are test items with `--type SUITE`. Child items use `--parent-uuid`.
 
 ## 1. start-launch
 
-Start a new launch. Prints the launch UUID to stdout.
+Start a new launch. Prints the launch UUID to stdout. The launch also gets the system attributes `agent` (`gorp|<version>`), `os` and `go`.
 
 ```sh
 LAUNCH_UUID=$(gorp report start-launch \
@@ -66,7 +68,14 @@ LAUNCH_UUID=$(gorp report start-launch \
 | `--name` | `-n` | | | **Required.** Launch name |
 | `--description` | | | | Launch description |
 | `--attr` | `-a` | | | Attribute `key:value` or `value` (repeatable) |
-| `--mode` | | | `DEFAULT` | `DEFAULT` or `DEBUG` |
+| `--mode` | | | `DEFAULT` | `DEFAULT` or `DEBUG` (case-insensitive; anything else is rejected) |
+| `--rerun` | | | `false` | Rerun the latest launch with the same name |
+| `--rerun-of` | | | | UUID of the launch to rerun (implies `--rerun`) |
+
+On a rerun the printed UUID is the one of the launch being rerun (ReportPortal 5.13.5+); always use the printed UUID.
+Items are matched to the existing ones by test case ID (derived from code ref or tree position when not given);
+a matched test becomes the latest attempt, the earlier one its retry.
+No launch to rerun → 404 error.
 
 ---
 
@@ -94,11 +103,15 @@ TEST_UUID=$(gorp report start-test \
 |------|-------|-----|---------|-------------|
 | `--launch-uuid` | | `LAUNCH_UUID` | | **Required.** Launch UUID |
 | `--name` | `-n` | | | **Required.** Item name |
-| `--type` | `-t` | | `TEST` | `SUITE`, `TEST`, `STEP`, `SCENARIO`, etc. |
+| `--type` | `-t` | | `TEST` | `SUITE`, `STORY`, `TEST`, `SCENARIO`, `STEP`, `BEFORE_*`/`AFTER_*` (`CLASS`, `GROUPS`, `METHOD`, `SUITE`, `TEST`); case-insensitive, anything else is rejected |
 | `--parent-uuid` | | `PARENT_UUID` | | Parent UUID (creates child item) |
 | `--description` | | | | Description |
 | `--code-ref` | | | | Source code reference |
 | `--attr` | `-a` | | | Attribute (repeatable) |
+| `--test-case-id` | | | | Test case ID (default: derived by the server from `--code-ref`) |
+| `--param` | | | | Parameter `key=value` (repeatable; a comma separates parameters) |
+| `--retry-of` | | | | UUID of the previous attempt; the item becomes its retry. Requires `--parent-uuid` |
+| `--has-stats` | | | `true` | `--has-stats=false` (with `=`) makes a nested step, not counted in statistics |
 
 ---
 
@@ -158,12 +171,15 @@ gorp report finish-test \
 | `--launch-uuid` | | `LAUNCH_UUID` | | **Required.** Launch UUID |
 | `--item-uuid` | | `ITEM_UUID` | | **Required.** Test item UUID |
 | `--status` | | | | Optional. `PASSED`, `FAILED`, `SKIPPED`, etc. |
+| `--issue-type` | | | | Defect type locator (`pb001`, `ab001`, `si001`, `ti001`, `nd001`, custom) or `NOT_ISSUE`. Applied only to `FAILED`/`SKIPPED` items with statistics; an unknown locator leaves the item unfinished without an error |
+| `--description` | | | | Replaces the description given at start |
+| `--attr` | `-a` | | | Attribute (repeatable), added to the ones given at start |
 
 ---
 
 ## 6. finish-launch
 
-Close the launch with a final status.
+Close the launch with a final status. Prints the launch UUID, then the link to the launch in the UI on the next line.
 
 ```sh
 gorp report finish-launch \
@@ -175,6 +191,8 @@ gorp report finish-launch \
 |------|-------|-----|---------|-------------|
 | `--launch-uuid` | | `LAUNCH_UUID` | | **Required.** Launch UUID |
 | `--status` | | | | Optional. `PASSED`, `FAILED`, `STOPPED`, etc. |
+| `--description` | | | | Appended to the description given at start |
+| `--attr` | `-a` | | | Attribute (repeatable), added to the ones given at start |
 
 ---
 
@@ -244,6 +262,7 @@ go test -json ./... | gorp report test2json --quality-gate-check
 | `--rerun-of` | | `LAUNCH_RERUN_OF` | | UUID of the launch to rerun; implies `--rerun`. The printed UUID is the one the server returns (the original launch's, RP 5.13.5+) |
 | `--skipped-issue` | | `SKIPPED_ISSUE` | `true` | Skipped tests are "To Investigate" (`true`) or "No Defect" (`false`) |
 | `--retries` | | `REPORT_RETRIES` | `true` | A test that runs again in the same input (`go test -count=N`, `gotestsum --rerun-fails`) is a retry of its previous run; `false` reports every run as its own item |
+| `--legacy-test-items` | | `LEGACY_TEST_ITEMS` | `false` | Deprecated: old shape (`TEST` items, subtests flat); ReportPortal shows no statistics for it. Parameters and retries are still reported (a test with subtests is then a retry too) |
 | `--print-launch-uuid` | | | `false` | Print the launch UUID and link after reporting completes |
 | `--quality-gate-check` | `-qgc` | `QUALITY_GATE_CHECK` | `false` | Poll the quality gate after reporting; exits **10** on non-`PASSED` status |
 | `--quality-gate-timeout` | `-qgt` | `QUALITY_GATE_TIMEOUT` | `1m` | Shared with `quality-gate check` |
@@ -324,6 +343,7 @@ gorp quality-gate check --launch-uuid "$LAUNCH_UUID"
 | `--reportEmptyPkg` | `-ep` | `REPORT_EMPTY_PKG` | `false` | Report packages with no test files |
 | `--skipped-issue` | | `SKIPPED_ISSUE` | `true` | Skipped tests are "To Investigate" (`true`) or "No Defect" (`false`) |
 | `--retries` | | `REPORT_RETRIES` | `true` | Repeated runs of a test are retries |
+| `--legacy-test-items` | | `LEGACY_TEST_ITEMS` | `false` | Deprecated: old shape (`TEST` items, subtests flat), as on `test2json`; use the same value for every shard |
 
 Launch-level flags of `test2json` (`--launchName`, `--attr`, `--description`, `--mode`, `--rerun`, `--rerun-of`,
 `--print-launch-uuid`, `--quality-gate-*`) do not exist on `append`. The launch is looked up once before the input

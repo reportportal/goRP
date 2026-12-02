@@ -1,10 +1,15 @@
 package commands
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -100,7 +105,7 @@ func TestReportCommands_Flags(t *testing.T) {
 	t.Parallel()
 
 	appendFlags := flagNames(reportAppendCommand.Flags)
-	for _, name := range []string{"launch-uuid", "file", "f", "reportEmptyPkg", "ep", "skipped-issue", "retries"} {
+	for _, name := range []string{"launch-uuid", "file", "f", "reportEmptyPkg", "ep", "skipped-issue", "retries", "legacy-test-items"} {
 		assert.Contains(t, appendFlags, name)
 	}
 	for _, name := range []string{
@@ -149,6 +154,64 @@ func TestReportAppend_ReportsIntoExistingLaunch(t *testing.T) {
 	for _, finish := range srv.itemFinishes {
 		assert.Contains(t, finish, `"launchUuid":"`+existingUUID+`"`)
 	}
+}
+
+// --legacy-test-items is a flag of how the tests are reported, so `report append` has it too: the
+// shards of one launch can be reported the same way as `report test2json` would report them.
+func TestReportAppend_LegacyTestItems(t *testing.T) {
+	t.Parallel()
+
+	srv := newAppendServer(t, launchStatusInProgress, launchBeforeEvents, false)
+	var mu sync.Mutex
+	var starts []map[string]any // the bodies of the item starts, with their path as "path"
+	reporting := srv.Config.Handler
+	srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/item") {
+			raw, err := io.ReadAll(r.Body)
+			assert.NoError(t, err)
+			var body map[string]any
+			assert.NoError(t, json.Unmarshal(raw, &body))
+			body["path"] = r.URL.Path
+			mu.Lock()
+			starts = append(starts, body)
+			mu.Unlock()
+			r.Body = io.NopCloser(bytes.NewReader(raw))
+		}
+		reporting.ServeHTTP(w, r)
+	})
+	file := writeEventLines(t,
+		event("run", "TestTable"),
+		event("run", "TestTable/size=64"),
+		event("pass", "TestTable/size=64"),
+		event("pass", "TestTable"),
+		event("pass", ""),
+	)
+
+	cmd := appendCmd(t, file, existingUUID)
+	require.NoError(t, cmd.Set("legacy-test-items", "true"))
+	cfg := &clientConfig{URL: srv.URL, Project: "proj", ApiKey: "tok"}
+	_, err := reportAppend(t.Context(), cfg, cmd)
+	require.NoError(t, err)
+
+	assert.Zero(t, srv.launchStarts.Load())
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, starts, 3)
+	assert.Equal(t, "SUITE", starts[0]["type"])
+	for i, name := range []string{"TestTable", "TestTable/size=64"} {
+		start := starts[i+1]
+		assert.Equal(t, name, start["name"])
+		assert.Equal(t, "TEST", start["type"], name)
+		assert.Equal(
+			t,
+			"/api/v2/proj/item/suite-1",
+			start["path"],
+			"%s is flat under the suite",
+			name,
+		)
+		assert.Equal(t, existingUUID, start["launchUuid"], name)
+	}
+	assert.Equal(t, []any{map[string]any{"key": "size", "value": "64"}}, starts[2]["parameters"])
 }
 
 func TestReportAppend_FinishedLaunchIsOnlyAWarning(t *testing.T) {

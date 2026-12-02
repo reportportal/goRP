@@ -129,6 +129,13 @@ func test2jsonItemFlags() []cli.Flag {
 			Value:   true,
 		},
 		&cli.BoolFlag{
+			Name: "legacy-test-items",
+			Usage: "Deprecated: report tests the old way (TEST items, subtests flat under the package suite). " +
+				"ReportPortal shows no statistics for such launches. Will be removed in v6",
+			Sources: cli.EnvVars("LEGACY_TEST_ITEMS"),
+			Value:   false,
+		},
+		&cli.BoolFlag{
 			Name: "retries",
 			Usage: "Report a test that runs again in the same input (go test -count=N, gotestsum --rerun-fails) " +
 				"as a retry of its previous run: only the last run is counted. " +
@@ -144,6 +151,7 @@ func itemOptions(cmd *cli.Command) reporterOptions {
 	return reporterOptions{
 		reportEmpty:  cmd.Bool("reportEmptyPkg"),
 		skippedIssue: cmd.Bool("skipped-issue"),
+		legacyItems:  cmd.Bool("legacy-test-items"),
 		retries:      cmd.Bool("retries"),
 	}
 }

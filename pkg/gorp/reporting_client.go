@@ -100,6 +100,69 @@ func (c *ReportingClient) finishLaunch(
 	return &rs, err
 }
 
+// LaunchInfo is what GetLaunchByUUID tells about a launch.
+type LaunchInfo struct {
+	// ID is the numeric ID of the launch, as used by the UI and the non-reporting API
+	ID     int64
+	UUID   string
+	Name   string
+	Status string
+	// StartTime is zero when the server did not send it
+	StartTime time.Time
+}
+
+// UnmarshalJSON decodes the launch as returned by ReportPortal. The response is not decoded into the
+// generated launch model on purpose: startTime is an RFC3339 string or epoch milliseconds, depending
+// on the server version and the requested media type, and the generated model reads only the former.
+func (l *LaunchInfo) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		ID        int64           `json:"id"`
+		UUID      string          `json:"uuid"`
+		Name      string          `json:"name"`
+		Status    string          `json:"status"`
+		StartTime json.RawMessage `json:"startTime"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	*l = LaunchInfo{ID: raw.ID, UUID: raw.UUID, Name: raw.Name, Status: raw.Status}
+
+	var millis int64
+	switch {
+	case len(raw.StartTime) == 0 || string(raw.StartTime) == "null":
+	case json.Unmarshal(raw.StartTime, &millis) == nil:
+		l.StartTime = time.UnixMilli(millis).UTC()
+	default:
+		if err := json.Unmarshal(raw.StartTime, &l.StartTime); err != nil {
+			return fmt.Errorf("launch startTime: %w", err)
+		}
+	}
+	return nil
+}
+
+// GetLaunchByUUID looks a launch up by its UUID. An unknown UUID is an *HTTPError with status 404.
+//
+// The reporting (v2) API is asynchronous and does not check the launch UUID of an item or a log: what is
+// sent for an unknown launch is accepted and dropped later. Use this call to check a UUID that was not
+// returned by StartLaunch of this process before reporting into it. A launch that was started a moment
+// ago may not be visible yet.
+func (c *ReportingClient) GetLaunchByUUID(ctx context.Context, uuid string) (*LaunchInfo, error) {
+	var launch LaunchInfo
+	_, err := c.http.R().
+		SetContext(ctx).
+		SetPathParams(map[string]string{
+			"project": c.project,
+			"uuid":    uuid,
+		}).
+		SetResult(&launch).
+		Get("/api/v1/{project}/launch/uuid/{uuid}")
+	if err != nil {
+		return nil, err
+	}
+
+	return &launch, nil
+}
+
 // StopLaunch finishes the launch with the STOPPED status. ReportPortal has no separate v2 stop endpoint,
 // so this is FinishLaunch with Statuses.Stopped, which also lets a launch that still has running items be deleted.
 func (c *ReportingClient) StopLaunch(
@@ -262,8 +325,35 @@ func (c *ReportingClient) SaveLogMultipart(
 	log []*openapi.SaveLogRQ,
 	files []Multipart,
 ) (*openapi.EntryCreatedAsyncRS, error) {
+	entries, err := c.SaveLogBatch(ctx, log, files)
+	if err != nil {
+		return nil, err
+	}
+	// only the first log's ID fits into the result; SaveLogBatch has the answer for every log
+	rs := &openapi.EntryCreatedAsyncRS{}
+	if len(entries) > 0 && !entries[0].Failed() {
+		rs.Id = openapi.PtrString(entries[0].ID)
+	}
+
+	return rs, nil
+}
+
+// SaveLogBatch saves a batch of logs with their attachments and returns the server's answer for
+// every log, in the order of logs.
+//
+// The server answers a batch with 201 even if it did not accept some of the logs (a log without
+// launch UUID or time, a log that names an attachment which is not in files): the error is nil then,
+// and the entry of such a log is Failed. The error tells only that the request as a whole failed.
+//
+// An attachment belongs to the log whose File.Name is its file name. One request can carry
+// DefaultLogBatchAttachments attachments; LogBatcher splits batches accordingly.
+func (c *ReportingClient) SaveLogBatch(
+	ctx context.Context,
+	logs []*openapi.SaveLogRQ,
+	files []Multipart,
+) ([]LogBatchEntry, error) {
 	var bodyBuf bytes.Buffer
-	err := json.NewEncoder(&bodyBuf).Encode(log)
+	err := json.NewEncoder(&bodyBuf).Encode(logs)
 	if err != nil {
 		return nil, fmt.Errorf("unable to encode log payload: %w", err)
 	}
@@ -288,14 +378,11 @@ func (c *ReportingClient) SaveLogMultipart(
 		rq.SetMultipartField("file", fileName, contentType, reader)
 	}
 
-	// With attachments the server answers with a batch: {"responses":[{"id":"..."}]}.
-	// The generated response type is not embedded on purpose: its custom UnmarshalJSON would be
-	// promoted and swallow the "responses" field.
+	// The server answers with a batch: {"responses":[{"id":"..."},{"message":"...","stackTrace":"..."}]}.
+	// A single {"id":"..."} is accepted too.
 	var rs struct {
-		ID        *string `json:"id"`
-		Responses []struct {
-			ID *string `json:"id"`
-		} `json:"responses"`
+		ID        string          `json:"id"`
+		Responses []LogBatchEntry `json:"responses"`
 	}
 	_, err = rq.
 		SetResult(&rs).
@@ -303,9 +390,9 @@ func (c *ReportingClient) SaveLogMultipart(
 	if err != nil {
 		return nil, fmt.Errorf("unable to send log: %w", err)
 	}
-	if rs.ID == nil && len(rs.Responses) > 0 {
-		rs.ID = rs.Responses[0].ID
+	if len(rs.Responses) == 0 && rs.ID != "" {
+		return []LogBatchEntry{{ID: rs.ID}}, nil
 	}
 
-	return &openapi.EntryCreatedAsyncRS{Id: rs.ID}, nil
+	return rs.Responses, nil
 }

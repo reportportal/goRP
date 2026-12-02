@@ -33,6 +33,7 @@ Exit code `10` means the quality gate failed; see [Exit Codes](#exit-codes).
    - [launch list](#launch-list)
    - [launch merge](#launch-merge)
    - [report test2json](#report-test2json)
+   - [report append](#report-append)
    - [report start-launch](#report-start-launch)
    - [report start-test](#report-start-test)
    - [report log](#report-log)
@@ -246,6 +247,7 @@ the reporter; to fully decouple them, write the stream to a file and report it a
 | `--rerun-of` | | `LAUNCH_RERUN_OF` | | UUID of the launch to rerun. Implies `--rerun`. |
 | `--reportEmptyPkg` | `--ep` | `REPORT_EMPTY_PKG` | `false` | Report packages with no test files |
 | `--skipped-issue` | | `SKIPPED_ISSUE` | `true` | Whether skipped tests are "To Investigate" (`true`, ReportPortal's default) or "No Defect" (`false`) |
+| `--retries` | | `REPORT_RETRIES` | `true` | Report a test that runs again in the same input as a retry of its previous run. See [Repeated runs](#repeated-runs-retries). |
 | `--legacy-test-items` | | `LEGACY_TEST_ITEMS` | `false` | Deprecated, removed in v6: report tests the old way, as `TEST` items with subtests flat under the package suite. ReportPortal shows no statistics for such launches |
 | `--print-launch-uuid` | | | `false` | Print `ReportPortal Launch UUID: <uuid>` and `ReportPortal Launch: <url>` to stdout after reporting |
 | `--quality-gate-check` | `--qgc` | `QUALITY_GATE_CHECK` | `false` | Poll for quality gate result after reporting; exits `10` on failure |
@@ -261,23 +263,105 @@ Earlier versions reported every test, subtests included, as a `TEST` item direct
 its full name (`TestTable/a`). ReportPortal counts no statistics for `TEST` items, so those launches showed none.
 `uniqueId`, `codeRef` and `testCaseId` keep the full test path, so test history continues across the change. Dashboards
 and filters that select items by type `TEST` or by a subtest's full name need updating. To keep the old shape for now,
-pass `--legacy-test-items` (deprecated, removed in v6).
+pass `--legacy-test-items` (deprecated, removed in v6). The old shape changes only where the items are and how
+they are named: a `key=value` subtest still gets its parameters (see below), and a test that runs again
+is still a [retry](#repeated-runs-retries) of its previous run. As no item has children then, a test with subtests
+that runs again is a retry too, instead of one item that is reused.
 
 **Usage analytics.** Like the other ReportPortal clients, `report test2json` and `report start-launch` send one
 anonymous event to Google Analytics when they start a launch (client and agent names and versions, the Go version,
 a random ID kept in `~/.rp/rp.properties`; nothing about your server, project or tests); set `AGENT_NO_ANALYTICS`
 to any value to turn it off. The event is sent in the background and waited for 3 s at most; it never fails the
-command. The library's `ReportingClient` sends none; a Go program may call `gorp.SendLaunchStartEvent` itself.
+command. `report append` starts no launch and sends none. The library's `ReportingClient` sends none; a Go program may call `gorp.SendLaunchStartEvent` itself.
 
 The launch finishes as `FAILED` if any test or package failed, otherwise `PASSED`. If the run is interrupted
 (Ctrl-C, `SIGTERM`) or the input stream breaks midway, items that are still running are finished as `INTERRUPTED`,
 followed by the launch, so nothing is left `IN_PROGRESS`. A second Ctrl-C terminates immediately.
+
+**Logs.** Test output is sent in batches of 10 log entries, and at least every 5 seconds, so the output of a
+long-running test is visible in ReportPortal while the test runs. A log the server rejects fails the report in the
+same way as a failed request (the launch is finished as `INTERRUPTED`, exit code 1).
+
+**Parameters.** A subtest whose name is `key=value` (the naming convention of Go's table tests and benchmarks)
+gets that pair as a ReportPortal parameter: `t.Run("size=64", …)` → `size=64`. Several pairs in one name can be
+separated by `/` or `,` (`size=64/align=8`, `tls=true,http2=false`), and a subtest also gets the parameters of the
+subtests it is nested in. Only names that consist of such pairs count: `fails_when_n=1` (a sentence; Go turns
+spaces into underscores, so keys with `_` are not accepted), `expr=a=b` or `k=` give no parameter. The test case
+ID is not affected: it stays the full test name.
+
+**Build failures.** A package that does not compile (or fails `go vet`) runs no test. With Go 1.24 or later,
+`go test -json` puts the compiler output into the stream; the package is then reported as a `FAILED` suite with
+that output as one `ERROR` log, and the launch is `FAILED`. A broken dependency fails every package that imports
+it, each with the same log. Such a suite has no test items, so it does not show up in the launch's
+total/passed/failed numbers. With older Go versions the build output goes to stderr, which gorp does not see: the
+suite is reported as `FAILED` without the log.
+
+#### Repeated runs (retries)
+
+A test can run more than once in one input: `go test -count=N` runs every test N times, and
+`gotestsum --rerun-fails --jsonfile` appends the reruns of the failed tests. Such runs are reported as ReportPortal
+**retries**: the test case is one item with the result of its **last** run, and the earlier runs are kept as its
+retries (with their logs).
+
+- A test without subtests is a retry of its previous run. A test with subtests, like the package's suite, is a
+  container that is not counted itself: it is reported once and finished again by every run, and its subtests are
+  the retries. Subtests that do not run again (gotestsum reruns only the failed ones) stay as they are.
+- The launch is `FAILED` when the last run of a test or of a package failed. For `go test -count=N` a failed run
+  fails the package, so the launch is `FAILED` although the last run of every test may have passed. For gotestsum a
+  rerun that passes makes the package pass, so the launch is `PASSED`, like gotestsum's own exit code.
+- **This changes the statistics for `-count=N`.** Before, every run was a separate item: `-count=3` of 10 tests
+  gave `total 30`. Now it gives `total 10`, each with two retries, and a test that failed in an earlier run and
+  passed in the last one is counted as passed. To find flaky tests, look for items with retries; to count every
+  run as before, use `--retries=false`.
 
 **Reruns.** `--rerun` reports into the latest launch with the same `--launchName`, `--rerun-of <uuid>`
 into that launch whatever its name. ReportPortal then updates the tests that are reported again, adds the new
 ones and finishes the launch with the new status. If there is no launch to rerun, the server answers 404 and the
 command fails. The printed launch UUID is always the one the server answered with: for a rerun that is the UUID
 of the original launch (ReportPortal 5.13.5 and later; older servers may return a UUID that is not the launch's).
+
+---
+
+### report append
+
+Report `go test -json` output into a launch that exists already, for example when several CI jobs (shards) report
+one test run. It reads the same input as `report test2json` and reports the tests in the same way, but it does not
+start the launch and does not finish it, also not when it is interrupted (it then finishes only its own running
+items as `INTERRUPTED`). Nothing is printed.
+
+```sh
+LAUNCH_UUID=$(gorp report start-launch --name "PR #42")       # one job, before the tests run
+
+# every shard
+go test -json ./pkg/a/... | gorp report append --launch-uuid "$LAUNCH_UUID"
+go test -json ./pkg/b/... | gorp report append --launch-uuid "$LAUNCH_UUID"
+
+gorp report finish-launch --launch-uuid "$LAUNCH_UUID"        # one job, after all shards
+gorp quality-gate check --launch-uuid "$LAUNCH_UUID"
+```
+
+| Flag | Short | Env var | Default | Description |
+|------|-------|---------|---------|-------------|
+| `--launch-uuid` | | `LAUNCH_UUID` | | **Required.** UUID of the launch to report into |
+| `--file` | `-f` | `FILE` | stdin | Input file (test2json format). Reads stdin if omitted. |
+| `--reportEmptyPkg` | `--ep` | `REPORT_EMPTY_PKG` | `false` | Report packages with no test files |
+| `--skipped-issue` | | `SKIPPED_ISSUE` | `true` | Whether skipped tests are "To Investigate" (`true`) or "No Defect" (`false`) |
+| `--retries` | | `REPORT_RETRIES` | `true` | Report a test that runs again in the same input as a retry of its previous run. See [Repeated runs](#repeated-runs-retries). |
+| `--legacy-test-items` | | `LEGACY_TEST_ITEMS` | `false` | Deprecated, removed in v6: report tests the old way, see [report test2json](#report-test2json). Use the same value for every command that reports into the launch |
+
+The launch is set up with `report start-launch` (name, attributes, description, mode) and finished with
+`report finish-launch`; its quality gate is checked with `quality-gate check` after that.
+
+- Before the input is read, the launch is looked up once (`GET /api/v1/{project}/launch/uuid/{uuid}`). If it is not
+  found, the command fails at once: without this check ReportPortal would accept the results and drop them
+  silently. ReportPortal creates a launch asynchronously, so a launch that was started a moment ago may not be
+  found yet.
+- **Start the launch before the tests run.** ReportPortal silently drops items that start before their launch, so
+  the command fails when the first test event is older than the launch.
+- A launch that is already finished only gives a warning: ReportPortal accepts results for it, but does not update
+  its status.
+- The status of the launch is decided when it is finished: `finish-launch` without `--status` lets ReportPortal
+  derive it from the reported items.
 
 ---
 
@@ -608,19 +692,20 @@ all, err := client.GetAllLaunchesByFilterString(ctx, "my_project",
 | `GORP_HOST` | `--host` | ReportPortal server URL |
 | `GORP_CONFIG` | `--config` | Configuration file to use instead of `~/.gorp` |
 | `LAUNCH_NAME` | `--launchName` | Launch name for `report test2json` |
-| `FILE` | `--file` | Input file for `report test2json` |
+| `FILE` | `--file` | Input file for `report test2json` and `report append` |
 | `LAUNCH_DESCRIPTION` | `--description` | Launch description for `report test2json` |
 | `LAUNCH_MODE` | `--mode` | Launch mode for `report test2json` (`DEFAULT` or `DEBUG`) |
 | `LAUNCH_RERUN` | `--rerun` | `report test2json`: rerun the latest launch with the same name |
 | `LAUNCH_RERUN_OF` | `--rerun-of` | `report test2json`: UUID of the launch to rerun |
 | `REPORT_EMPTY_PKG` | `--reportEmptyPkg` | Report packages with no tests |
-| `AGENT_NO_ANALYTICS` | | Any value turns off the anonymous usage event sent on a launch start (see [report test2json](#report-test2json)) |
+| `REPORT_RETRIES` | `--retries` | `report test2json` and `report append`: repeated runs of a test are retries (`true`) or separate items (`false`) |
+| `AGENT_NO_ANALYTICS` | | Any value turns off the anonymous usage event sent on a launch start by `report test2json` and `report start-launch` (see [report test2json](#report-test2json)) |
 | `SKIPPED_ISSUE` | `--skipped-issue` | Skipped tests are "To Investigate" (`true`) or "No Defect" (`false`) |
-| `LEGACY_TEST_ITEMS` | `--legacy-test-items` | Deprecated: report tests the old way (`TEST` items, subtests flat) |
+| `LEGACY_TEST_ITEMS` | `--legacy-test-items` | `report test2json` and `report append`, deprecated: report tests the old way (`TEST` items, subtests flat) |
 | `QUALITY_GATE_CHECK` | `--quality-gate-check` | Enable quality gate check after report |
 | `QUALITY_GATE_TIMEOUT` | `--quality-gate-timeout` | Quality gate poll timeout (e.g. `2m`) |
 | `QUALITY_GATE_CHECK_INTERVAL` | `--quality-gate-check-interval` | Quality gate poll interval (e.g. `5s`) |
-| `LAUNCH_UUID` | `--launch-uuid` | Launch UUID for report step commands and `quality-gate check` |
+| `LAUNCH_UUID` | `--launch-uuid` | Launch UUID for `report append`, the report step commands and `quality-gate check` |
 | `ITEM_UUID` | `--item-uuid` | Test item UUID for `report log` and `report finish-test` |
 | `PARENT_UUID` | `--parent-uuid` | Parent item UUID for `report start-test` |
 | `FILTER` | `--filter` | Raw filter for `launch list` |

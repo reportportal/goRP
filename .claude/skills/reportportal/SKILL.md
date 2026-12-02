@@ -33,6 +33,8 @@ Global flags (set on the root `gorp` command, before the subcommand):
 
 `--uuid`/`GORP_UUID` still work but log a deprecation warning — prefer `--api-key`/`GORP_API_KEY`.
 
+`start-launch` and `test2json` send one anonymous usage event to Google Analytics per launch start; set `AGENT_NO_ANALYTICS` (any value) to turn it off. The library's `ReportingClient` sends none; a Go program may call `gorp.SendLaunchStartEvent` itself.
+
 ## Reporting Lifecycle
 
 ```mermaid
@@ -50,7 +52,7 @@ Suites are test items with `--type SUITE`. Child items use `--parent-uuid`.
 
 ## 1. start-launch
 
-Start a new launch. Prints the launch UUID to stdout.
+Start a new launch. Prints the launch UUID to stdout. The launch also gets the system attributes `agent` (`gorp|<version>`), `os` and `go`.
 
 ```sh
 LAUNCH_UUID=$(gorp report start-launch \

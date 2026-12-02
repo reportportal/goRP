@@ -534,7 +534,8 @@ if errors.As(err, &httpErr) {
 ```
 
 Errors of the generated client (`client.LaunchAPI…`) also unwrap to `*openapi.GenericOpenAPIError`
-(`errors.As`), with the same `Body()` and, for a ReportPortal error body, `Model()`. If you build an
+(`errors.As`), with the same `Body()`. Read the error code and message from `HTTPError`: `Model()` stays
+nil while the bundled API spec declares `errorCode` as a string, because the server sends a number. If you build an
 `openapi.APIClient` yourself, set `Configuration.ResponseMiddleware = gorp.OpenAPIErrorMiddleware`
 to get the same errors.
 

@@ -1,7 +1,6 @@
 package gorp
 
 import (
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -14,21 +13,17 @@ import (
 )
 
 // ReportPortal writes ErrorRS.errorCode as a number (see ErrorRS.ErrorTypeSerializer in service-api),
-// so the generated client has to decode error bodies of this shape. The bodies below are what a real
-// server returns.
+// while the current spec declares it as a string. The generated client must still return the server's
+// code and message for such bodies, whatever the spec says. The bodies below are what a real server returns.
 func TestOpenAPIClientDecodesErrorResponse(t *testing.T) {
 	t.Parallel()
 
 	const project = "prj"
 
 	tests := []struct {
-		name   string
-		status int
-		body   string
-		// declared tells whether the spec declares an error model for this status of the operation.
-		// When it doesn't, the generated client leaves Model() empty and the caller decodes Body().
-		// Such cases accept both, so a spec refresh that declares the status doesn't break the test.
-		declared bool
+		name     string
+		status   int
+		body     string
 		call     func(c *Client) error
 		wantCode int64
 		wantMsg  string
@@ -46,10 +41,9 @@ func TestOpenAPIClientDecodesErrorResponse(t *testing.T) {
 			wantMsg:  "Launch '1' not found. Did you use correct Launch ID?",
 		},
 		{
-			name:     "activity not found, 404 is declared as ErrorRS",
-			status:   http.StatusNotFound,
-			body:     `{"errorCode":40411,"message":"Activity '1' not found. Did you use correct Activity ID?"}`,
-			declared: true,
+			name:   "activity not found, 404 is declared as ErrorRS",
+			status: http.StatusNotFound,
+			body:   `{"errorCode":40411,"message":"Activity '1' not found. Did you use correct Activity ID?"}`,
 			call: func(c *Client) error {
 				_, _, err := c.ActivityAPI.GetActivity(t.Context(), 1, project).Execute()
 
@@ -59,10 +53,9 @@ func TestOpenAPIClientDecodesErrorResponse(t *testing.T) {
 			wantMsg:  "Activity '1' not found. Did you use correct Activity ID?",
 		},
 		{
-			name:     "incorrect sorting parameter, 400 is declared as ErrorRS",
-			status:   http.StatusBadRequest,
-			body:     `{"errorCode":40012,"message":"Sorting parameter noSuchField is not defined"}`,
-			declared: true,
+			name:   "incorrect sorting parameter, 400 is declared as ErrorRS",
+			status: http.StatusBadRequest,
+			body:   `{"errorCode":40012,"message":"Sorting parameter noSuchField is not defined"}`,
 			call: func(c *Client) error {
 				_, _, err := c.LaunchAPI.GetProjectLaunches(t.Context(), project).
 					PageSort("noSuchField,asc").
@@ -74,10 +67,9 @@ func TestOpenAPIClientDecodesErrorResponse(t *testing.T) {
 			wantMsg:  "Sorting parameter noSuchField is not defined",
 		},
 		{
-			name:     "delete launch fails on the server, 500 is declared as ErrorRS",
-			status:   http.StatusInternalServerError,
-			body:     `{"errorCode":5000,"message":"Unclassified error [TransientObjectException]"}`,
-			declared: true,
+			name:   "delete launch fails on the server, 500 is declared as ErrorRS",
+			status: http.StatusInternalServerError,
+			body:   `{"errorCode":5000,"message":"Unclassified error [TransientObjectException]"}`,
 			call: func(c *Client) error {
 				_, _, err := c.LaunchAPI.DeleteLaunch(t.Context(), 80, project).Execute()
 
@@ -114,15 +106,11 @@ func TestOpenAPIClientDecodesErrorResponse(t *testing.T) {
 			assert.Contains(t, err.Error(), http.StatusText(tt.status))
 			assert.NotContains(t, err.Error(), "cannot unmarshal")
 
-			errorRS, ok := apiErr.Model().(openapi.ComEpamReportportalBaseInfrastructureRulesExceptionErrorRS)
-			if tt.declared {
-				require.Truef(t, ok, "unexpected error model %T", apiErr.Model())
-			} else if !ok {
-				require.NoError(t, json.Unmarshal(apiErr.Body(), &errorRS))
-			}
-
-			assert.Equal(t, tt.wantCode, errorRS.GetErrorCode())
-			assert.Equal(t, tt.wantMsg, errorRS.GetMessage())
+			var httpErr *HTTPError
+			require.ErrorAs(t, err, &httpErr)
+			assert.Equal(t, tt.status, httpErr.StatusCode)
+			assert.Equal(t, tt.wantCode, httpErr.ErrorCode)
+			assert.Equal(t, tt.wantMsg, httpErr.Message)
 		})
 	}
 }

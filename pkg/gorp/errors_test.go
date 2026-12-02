@@ -254,13 +254,13 @@ func TestHTTPErrorForEveryResponseShape(t *testing.T) {
 				require.ErrorAs(t, err, &apiErr)
 				assert.Equal(t, tt.rs.body, string(apiErr.Body()))
 				assert.Equal(t, httpErr.Status, apiErr.Error())
-				if tt.wantCode != 0 && !strings.Contains(tt.rs.body, `"errorCode":"`) {
-					errorRS, ok := apiErr.Model().(openapi.ComEpamReportportalBaseInfrastructureRulesExceptionErrorRS)
-					require.Truef(t, ok, "unexpected error model %T", apiErr.Model())
-					assert.Equal(t, tt.wantCode, errorRS.GetErrorCode())
+				// Model() is the body decoded into the generated ErrorRS type, when it fits that type.
+				// The current spec declares errorCode as a string, so a numeric code leaves it nil;
+				// a spec that declares it as an integer fills it. The code and message are always in HTTPError.
+				if model := apiErr.Model(); model != nil {
+					errorRS, ok := model.(openapi.ComEpamReportportalBaseInfrastructureRulesExceptionErrorRS)
+					require.Truef(t, ok, "unexpected error model %T", model)
 					assert.Equal(t, tt.wantMsg, errorRS.GetMessage())
-				} else {
-					assert.Nil(t, apiErr.Model())
 				}
 			})
 		}

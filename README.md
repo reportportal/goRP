@@ -33,6 +33,7 @@ Exit code `10` means the quality gate failed; see [Exit Codes](#exit-codes).
    - [launch list](#launch-list)
    - [launch merge](#launch-merge)
    - [report test2json](#report-test2json)
+   - [report append](#report-append)
    - [report start-launch](#report-start-launch)
    - [report start-test](#report-start-test)
    - [report log](#report-log)
@@ -240,7 +241,6 @@ go test -json ./... | gorp report test2json --quality-gate-check
 | `--mode` | | `LAUNCH_MODE` | `DEFAULT` | Launch mode: `DEFAULT` or `DEBUG` (case-insensitive). Any other value is rejected before anything is sent. |
 | `--rerun` | | `LAUNCH_RERUN` | `false` | Report into the latest launch with the same name instead of creating a new one |
 | `--rerun-of` | | `LAUNCH_RERUN_OF` | | UUID of the launch to rerun. Implies `--rerun`. |
-| `--launch-uuid` | | | | Report into this existing launch instead of starting one. See [Reporting into an existing launch](#reporting-into-an-existing-launch). |
 | `--reportEmptyPkg` | `--ep` | `REPORT_EMPTY_PKG` | `false` | Report packages with no test files |
 | `--skipped-issue` | | `SKIPPED_ISSUE` | `true` | Whether skipped tests are "To Investigate" (`true`, ReportPortal's default) or "No Defect" (`false`) |
 | `--retries` | | `REPORT_RETRIES` | `true` | Report a test that runs again in the same input as a retry of its previous run. See [Repeated runs](#repeated-runs-retries). |
@@ -300,39 +300,45 @@ ones and finishes the launch with the new status. If there is no launch to rerun
 command fails. The printed launch UUID is always the one the server answered with: for a rerun that is the UUID
 of the original launch (ReportPortal 5.13.5 and later; older servers may return a UUID that is not the launch's).
 
-#### Reporting into an existing launch
+---
 
-With `--launch-uuid <uuid>` the results go into a launch that exists already, for example when several CI jobs
-(shards) report one test run. The launch is not started and not finished by `report test2json`, also not when the
-command is interrupted (it then finishes only its own running items as `INTERRUPTED`):
+### report append
+
+Report `go test -json` output into a launch that exists already, for example when several CI jobs (shards) report
+one test run. It reads the same input as `report test2json` and reports the tests in the same way, but it does not
+start the launch and does not finish it, also not when it is interrupted (it then finishes only its own running
+items as `INTERRUPTED`). Nothing is printed.
 
 ```sh
 LAUNCH_UUID=$(gorp report start-launch --name "PR #42")       # one job, before the tests run
 
 # every shard
-go test -json ./pkg/a/... | gorp report test2json --launch-uuid "$LAUNCH_UUID"
-go test -json ./pkg/b/... | gorp report test2json --launch-uuid "$LAUNCH_UUID"
+go test -json ./pkg/a/... | gorp report append --launch-uuid "$LAUNCH_UUID"
+go test -json ./pkg/b/... | gorp report append --launch-uuid "$LAUNCH_UUID"
 
 gorp report finish-launch --launch-uuid "$LAUNCH_UUID"        # one job, after all shards
 gorp quality-gate check --launch-uuid "$LAUNCH_UUID"
 ```
 
-- The UUID is looked up first (`GET /api/v1/{project}/launch/uuid/{uuid}`); a launch that is not found is looked
-  up again for up to 10 seconds, because launches are created asynchronously. An unknown UUID fails the command.
-  Without this check ReportPortal would accept the results and drop them silently.
+| Flag | Short | Env var | Default | Description |
+|------|-------|---------|---------|-------------|
+| `--launch-uuid` | | `LAUNCH_UUID` | | **Required.** UUID of the launch to report into |
+| `--file` | `-f` | `FILE` | stdin | Input file (test2json format). Reads stdin if omitted. |
+| `--reportEmptyPkg` | `--ep` | `REPORT_EMPTY_PKG` | `false` | Report packages with no test files |
+| `--skipped-issue` | | `SKIPPED_ISSUE` | `true` | Whether skipped tests are "To Investigate" (`true`) or "No Defect" (`false`) |
+| `--retries` | | `REPORT_RETRIES` | `true` | Report a test that runs again in the same input as a retry of its previous run. See [Repeated runs](#repeated-runs-retries). |
+
+The launch is set up with `report start-launch` (name, attributes, description, mode) and finished with
+`report finish-launch`; its quality gate is checked with `quality-gate check` after that.
+
+- Before the input is read, the launch is looked up once (`GET /api/v1/{project}/launch/uuid/{uuid}`). If it is not
+  found, the command fails at once: without this check ReportPortal would accept the results and drop them
+  silently. ReportPortal creates a launch asynchronously, so a launch that was started a moment ago may not be
+  found yet.
 - **Start the launch before the tests run.** ReportPortal silently drops items that start before their launch, so
   the command fails when the first test event is older than the launch.
 - A launch that is already finished only gives a warning: ReportPortal accepts results for it, but does not update
   its status.
-- `--launchName`, `--attr`, `--description` and `--mode` describe a launch to start; they are ignored with a
-  warning. `--rerun` and `--rerun-of` are rejected. The `skippedIssue` launch attribute cannot be set either, but
-  `--skipped-issue=false` still marks every skipped test as "No Defect".
-- `--print-launch-uuid` prints the given UUID. There is no launch link: the server returns it when the launch is
-  finished.
-- `--quality-gate-check` is rejected: the quality gate is calculated when the launch is finished. Run
-  `gorp quality-gate check` after `gorp report finish-launch`.
-- The flag has no environment variable on purpose: `LAUNCH_UUID` is commonly exported for the step commands, and
-  `report test2json` must not start joining a launch because of it.
 - The status of the launch is decided when it is finished: `finish-launch` without `--status` lets ReportPortal
   derive it from the reported items.
 
@@ -618,18 +624,18 @@ all, err := client.GetAllLaunchesByFilterString(ctx, "my_project",
 | `GORP_HOST` | `--host` | ReportPortal server URL |
 | `GORP_CONFIG` | `--config` | Configuration file to use instead of `~/.gorp` |
 | `LAUNCH_NAME` | `--launchName` | Launch name for `report test2json` |
-| `FILE` | `--file` | Input file for `report test2json` |
+| `FILE` | `--file` | Input file for `report test2json` and `report append` |
 | `LAUNCH_DESCRIPTION` | `--description` | Launch description for `report test2json` |
 | `LAUNCH_MODE` | `--mode` | Launch mode for `report test2json` (`DEFAULT` or `DEBUG`) |
 | `LAUNCH_RERUN` | `--rerun` | `report test2json`: rerun the latest launch with the same name |
 | `LAUNCH_RERUN_OF` | `--rerun-of` | `report test2json`: UUID of the launch to rerun |
 | `REPORT_EMPTY_PKG` | `--reportEmptyPkg` | Report packages with no tests |
-| `REPORT_RETRIES` | `--retries` | `report test2json`: repeated runs of a test are retries (`true`) or separate items (`false`) |
+| `REPORT_RETRIES` | `--retries` | `report test2json` and `report append`: repeated runs of a test are retries (`true`) or separate items (`false`) |
 | `SKIPPED_ISSUE` | `--skipped-issue` | Skipped tests are "To Investigate" (`true`) or "No Defect" (`false`) |
 | `QUALITY_GATE_CHECK` | `--quality-gate-check` | Enable quality gate check after report |
 | `QUALITY_GATE_TIMEOUT` | `--quality-gate-timeout` | Quality gate poll timeout (e.g. `2m`) |
 | `QUALITY_GATE_CHECK_INTERVAL` | `--quality-gate-check-interval` | Quality gate poll interval (e.g. `5s`) |
-| `LAUNCH_UUID` | `--launch-uuid` | Launch UUID for report step commands and `quality-gate check` |
+| `LAUNCH_UUID` | `--launch-uuid` | Launch UUID for `report append`, the report step commands and `quality-gate check` |
 | `ITEM_UUID` | `--item-uuid` | Test item UUID for `report log` and `report finish-test` |
 | `PARENT_UUID` | `--parent-uuid` | Parent item UUID for `report start-test` |
 | `FILTER` | `--filter` | Raw filter for `launch list` |

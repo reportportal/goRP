@@ -24,7 +24,7 @@ A Go CLI tool (`gorp`) and library (`pkg/gorp`) for [ReportPortal](https://repor
 |------|----------|
 | `commands.go` | `init`, config loading (`~/.gorp`), client builders (`buildClient`, `buildReportingClient`) |
 | `launch.go` | `launch list`, `launch merge` |
-| `report.go` | `report test2json` command: flags, input scanning, feeding events to the reporter |
+| `report.go` | `report test2json` and `report append` commands: flags (shared item flags in `test2jsonItemFlags`), launch lookup for `append`, input scanning, feeding events to the reporter |
 | `reporter.go` | `reporter`/`testEvent` types: test2json events → launch, `SUITE` per package, `STEP` per test, subtests nested under their parent |
 | `report_steps.go` | Atomic report commands: `start-launch`, `start-test`, `log`, `finish-test`, `finish-launch` |
 | `report_parameters.go` | `subtestParameters`: `key=value` subtest names → test item parameters for `report test2json` |
@@ -56,6 +56,7 @@ gorp
 │   └── merge
 ├── report
 │   ├── test2json
+│   ├── append
 │   ├── start-launch
 │   ├── start-test
 │   ├── log
@@ -130,6 +131,7 @@ The suite skips itself when no credentials are configured.
 - `report test2json` reports tests as `STEP` items (subtests nested under their parent `STEP`), not `TEST`: ReportPortal counts execution statistics and assigns "To Investigate" only for `STEP` items without children. Don't switch them back to `TEST`.
 - `ReportingClient.SaveLog` sends a one-entry multipart batch: a plain JSON body on `/log` is deprecated in ReportPortal 6.x.
 - `report test2json` reports a test that runs again in the same stream (`go test -count=N`, `gotestsum --rerun-fails`) as a ReportPortal retry (`--retries`, default on; see `startTest` in `reporter.go`). `retryOf` must be the UUID of the **latest** run: the server skips a `retryOf` that points to an item which is itself a retry, and the run then becomes one more counted item. Tests with subtests and suites are never retried; their item is reused (`reopen`) and finished again, which the server allows for items with children. Fixtures in `internal/commands/testdata/retries/` are real `go test`/gotestsum output.
+- `report append` is `report test2json` without the launch: both are thin wrappers over `runReporter` in `report.go`. `append` has only the item flags (`test2jsonItemFlags`) plus a required `--launch-uuid`; launch-level flags stay on `test2json` only, so there are no flag-combination rules to maintain. The reporter option `existing` means: don't start or finish the launch, and on interrupt finish only the reporter's own items. The launch is looked up **once** (`GetLaunchByUUID`, a 404 fails at once, no polling), because the reporting API silently drops items for an unknown launch or items older than the launch.
 - `Statuses.Canceled` (Go identifier, American spelling) serializes to the string `"CANCELLED"` (British spelling, matching the ReportPortal API) — don't "fix" the string value to match the identifier.
 - Generated types use long fully-qualified names (`ComEpamReportportal...`); short names (`StartLaunchRQ`, `PageMetadata`, …) are type aliases kept for backward compatibility in `scripts/openapi-compat/compat.go.tmpl`, which `task generate-openapi-client` copies to `pkg/openapi/compat.go`. If a regenerated spec renames a type, `go build` fails in `compat.go` — fix the template. An alias must point to the type with the same meaning, not just one that compiles: e.g. `LaunchResource` is the reporting model, while launch list/get endpoints return `LaunchViewModel` / `PageLaunchViewModel`.
 

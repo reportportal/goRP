@@ -4,8 +4,8 @@ description: >-
   Report test results to ReportPortal using the gorp CLI or the pkg/gorp Go
   library. Covers global config/auth, the six atomic report commands
   (start-launch, start-test, log, finish-test, finish-launch), the
-  test2json pipeline (including Go 1.27+ OutputType handling), quality-gate
-  check, launch list/merge, and the equivalent Go library calls. Use when
+  test2json pipeline (including Go 1.27+ OutputType handling), report append
+  (test2json into an existing launch, sharded CI), quality-gate check, launch list/merge, and the equivalent Go library calls. Use when
   the user asks about reporting test results, creating launches, test
   items, logs, file attachments, quality gates, merging launches, or
   integrating with ReportPortal from the command line or from Go code.
@@ -242,7 +242,6 @@ go test -json ./... | gorp report test2json --quality-gate-check
 | `--mode` | | `LAUNCH_MODE` | `DEFAULT` | `DEFAULT` or `DEBUG` (case-insensitive); other values are rejected before anything is sent |
 | `--rerun` | | `LAUNCH_RERUN` | `false` | Report into the latest launch with the same name (404 from the server if there is none) |
 | `--rerun-of` | | `LAUNCH_RERUN_OF` | | UUID of the launch to rerun; implies `--rerun`. The printed UUID is the one the server returns (the original launch's, RP 5.13.5+) |
-| `--launch-uuid` | | | | Report into an existing launch (sharded CI). The launch is looked up first (unknown UUID fails, retried for 10 s), and is neither started nor finished, also not on interrupt. Rejects `--rerun`, `--rerun-of` and `--quality-gate-check`; ignores `--launchName`, `--attr`, `--description`, `--mode`. No env var. The test events must not be older than the launch. |
 | `--skipped-issue` | | `SKIPPED_ISSUE` | `true` | Skipped tests are "To Investigate" (`true`) or "No Defect" (`false`) |
 | `--retries` | | `REPORT_RETRIES` | `true` | A test that runs again in the same input (`go test -count=N`, `gotestsum --rerun-fails`) is a retry of its previous run; `false` reports every run as its own item |
 | `--print-launch-uuid` | | | `false` | Print the launch UUID and link after reporting completes |
@@ -304,6 +303,34 @@ field: `"frame"` (test framing like `=== RUN`/`--- FAIL:`), `"error"` (first chu
 No flags are needed to enable this — it's automatic based on whether the incoming stream has
 `OutputType` set. See `internal/commands/reporter.go` (`logLevelForOutputType`, `shouldMergeOutput`)
 and `internal/commands/report_log_test.go` for the exact behavior and test fixtures.
+
+### report append (existing launch, sharded CI)
+
+`gorp report append` reports a test2json stream into a launch that exists already. It reports the tests exactly
+like `test2json`, but never starts or finishes the launch (on interrupt it finishes only its own items as
+`INTERRUPTED`) and prints nothing. The launch is described by `start-launch` and finished by `finish-launch`.
+
+```sh
+LAUNCH_UUID=$(gorp report start-launch --name "CI Run")             # before the tests run
+go test -json ./pkg/a/... | gorp report append --launch-uuid "$LAUNCH_UUID"   # every shard
+gorp report finish-launch --launch-uuid "$LAUNCH_UUID"              # after all shards
+gorp quality-gate check --launch-uuid "$LAUNCH_UUID"
+```
+
+| Flag | Short | Env | Default | Description |
+|------|-------|-----|---------|-------------|
+| `--launch-uuid` | | `LAUNCH_UUID` | | **Required.** Launch to report into |
+| `--file` | `-f` | `FILE` | | Read test2json input from a file instead of stdin |
+| `--reportEmptyPkg` | `-ep` | `REPORT_EMPTY_PKG` | `false` | Report packages with no test files |
+| `--skipped-issue` | | `SKIPPED_ISSUE` | `true` | Skipped tests are "To Investigate" (`true`) or "No Defect" (`false`) |
+| `--retries` | | `REPORT_RETRIES` | `true` | Repeated runs of a test are retries |
+
+Launch-level flags of `test2json` (`--launchName`, `--attr`, `--description`, `--mode`, `--rerun`, `--rerun-of`,
+`--print-launch-uuid`, `--quality-gate-*`) do not exist on `append`. The launch is looked up once before the input
+is read: a 404 fails at once (the launch does not exist, or was started a moment ago and is not created yet;
+ReportPortal would otherwise accept and silently drop the items). The command also fails when the first test event
+is older than the launch (ReportPortal silently drops such items); a launch that is not `IN_PROGRESS` only gives a
+warning.
 
 ---
 

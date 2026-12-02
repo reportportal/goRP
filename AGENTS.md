@@ -36,6 +36,7 @@ A Go CLI tool (`gorp`) and library (`pkg/gorp`) for [ReportPortal](https://repor
 | File | Contents |
 |------|----------|
 | `client.go` | `Client` — embeds generated OpenAPI client + launch helpers; `ClientOption`, `WithApiKeyAuth` |
+| `options.go` | `Option` (variadic settings of `NewClient`/`NewReportingClient`), `WithResponseMiddleware` |
 | `reporting_client.go` | `ReportingClient` — v2 reporting API (launches, test items, logs) via Resty |
 | `launches.go` | Launch list/merge helpers (Resty, `/api/v1/…`) |
 | `filters.go` | User-filter lookup for launch queries |
@@ -45,6 +46,7 @@ A Go CLI tool (`gorp`) and library (`pkg/gorp`) for [ReportPortal](https://repor
 | `analytics.go` | Anonymous usage event on a launch start (`SendLaunchStartEvent`, Google Analytics 4; client ID in `~/.rp/rp.properties`; off with `AGENT_NO_ANALYTICS`). Sent by the CLI's `report start-launch` and `report test2json`, never by `ReportingClient`. The API secret is the constant `analyticsAPISecret`; tests set `AGENT_NO_ANALYTICS` in `TestMain` and inject their own endpoint, so they never reach Google |
 | `multipart.go` | `Multipart` interface + `FileMultipart`/`ReaderMultipart` |
 | `model_api.go`, `model_enums.go` | Hand-written request/response types, `Statuses`, `TestItemTypes`, `LaunchModes`, log levels |
+| `model_parse.go` | `ParseLaunchMode`, `ParseItemType`, `ParseStatus` |
 
 ### CLI command tree
 

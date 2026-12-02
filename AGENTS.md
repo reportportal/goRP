@@ -14,7 +14,8 @@ A Go CLI tool (`gorp`) and library (`pkg/gorp`) for [ReportPortal](https://repor
 | `internal/commands/` | CLI command implementations (see below) |
 | `pkg/gorp/` | Hand-written public library (see below) |
 | `pkg/openapi/` | **Generated** OpenAPI client — never edit manually |
-| `scripts/` | OpenAPI spec preprocessing filter (`openapi-preprocess.jq`, run through the `jq` Docker image), short-name type aliases template (`openapi-compat/`) |
+| `examples/showcase/` | Runnable `pkg/gorp` example: a rich launch (attribute contract, nesting, parameters, fixtures, retries, defect types, reruns) |
+| `scripts/` | OpenAPI spec preprocessing filter (`openapi-preprocess.jq`, run through the `jq` Docker image), generator ignore list (`openapi-generator-ignore`), short-name type aliases template (`openapi-compat/`) |
 | `Taskfile.yml` | Task runner for build, test, lint, fmt, OpenAPI codegen |
 | `.claude/skills/reportportal/` | Skill for CLI/library reporting workflows (`start-launch`, `test2json`, quality gates, etc.). `.cursor/skills/reportportal/SKILL.md` symlinks to it — same file, don't edit both |
 
@@ -24,7 +25,8 @@ A Go CLI tool (`gorp`) and library (`pkg/gorp`) for [ReportPortal](https://repor
 |------|----------|
 | `commands.go` | `init`, config loading (`~/.gorp`), client builders (`buildClient`, `buildReportingClient`) |
 | `launch.go` | `launch list`, `launch merge` |
-| `report.go` | `report test2json` pipeline (test2json event stream → RP); `reporter`/`testEvent` types |
+| `report.go` | `report test2json` command: flags, input scanning, feeding events to the reporter |
+| `reporter.go` | `reporter`/`testEvent` types: test2json events → launch, `SUITE` per package, `STEP` per test, subtests nested under their parent |
 | `report_steps.go` | Atomic report commands: `start-launch`, `start-test`, `log`, `finish-test`, `finish-launch` |
 | `quality_gate.go` | `quality-gate check` (polls launch metadata until QG resolves) |
 | `util.go` | Shared CLI helpers (config file path, validation, stdin checks) |
@@ -40,6 +42,8 @@ A Go CLI tool (`gorp`) and library (`pkg/gorp`) for [ReportPortal](https://repor
 | `filters.go` | User-filter lookup for launch queries |
 | `oauth2.go` | Password-grant token source, `WithPasswordOwnerGrantAuth` |
 | `quality_gate.go` | `ParseQualityGate` from launch metadata |
+| `attributes.go` | `SystemAttributes` (agent/os/go), `SkippedIssueAttribute`, `NotIssue` |
+| `analytics.go` | Anonymous usage event on a launch start (`SendLaunchStartEvent`, Google Analytics 4; client ID in `~/.rp/rp.properties`; off with `AGENT_NO_ANALYTICS`). Sent by the CLI's `report start-launch` and `report test2json`, never by `ReportingClient`. The API secret is the constant `analyticsAPISecret`; tests set `AGENT_NO_ANALYTICS` in `TestMain` and inject their own endpoint, so they never reach Google |
 | `multipart.go` | `Multipart` interface + `FileMultipart`/`ReaderMultipart` |
 | `model_api.go`, `model_enums.go` | Hand-written request/response types, `Statuses`, `TestItemTypes`, `LaunchModes`, log levels |
 | `model_parse.go` | `ParseLaunchMode`, `ParseItemType`, `ParseStatus` |
@@ -86,12 +90,14 @@ against a fixed enum — pass any value `slog.Level.UnmarshalText` accepts (`deb
 | End-to-end tests against a real ReportPortal (not run by CI) | `task e2e` (see below) |
 | Lint (Docker, golangci-lint v2.15.0) | `task lint` |
 | Format (Docker) | `task fmt` |
-| Regenerate OpenAPI client | `task generate-openapi-client` (runs `preprocess:schema` first, then swaps the result into `pkg/openapi/` only on success) |
-| Refresh spec from upstream, then regenerate | Replace `reportportal-api-docs.json`, then `task generate-openapi-client` |
+| Regenerate OpenAPI client | `task generate-openapi-client` (runs `preprocess:schema` first, formats the output with `gofmt`, then swaps the result into `pkg/openapi/` only on success) |
+| Refresh spec from upstream, then regenerate | Replace `reportportal-api-docs.json` with the document from `https://demo.reportportal.io/api/api-docs`, then `task generate-openapi-client` |
 | Create release tag | `task tag VERSION=x.y.z` |
 | Goreleaser release | `task release` |
 
-Upstream snapshot: `reportportal-api-docs.json` (from [https://demo.reportportal.io/api/v1/api-docs](https://demo.reportportal.io/api/v1/api-docs)). `task preprocess:schema` applies `scripts/openapi-preprocess.jq` to it and writes the result to `openapi-modified.json` (git-ignored, derived), which is the input for codegen.
+Upstream snapshot: `reportportal-api-docs.json`, the `/api/api-docs` document of ReportPortal 26.1 (service-api 6.0.0). The canonical source is [https://demo.reportportal.io/api/api-docs](https://demo.reportportal.io/api/api-docs). Its `example` values are random and differ between downloads, so a refresh changes them even when the API did not change. `task preprocess:schema` applies `scripts/openapi-preprocess.jq` to it and writes the result to `openapi-modified.json` (git-ignored, derived), which is the input for codegen.
+
+`task generate-openapi-client` generates into `build/openapi`, formats it with plain `gofmt` (golangci-lint formatters skip generated files, so that is all the formatting `pkg/openapi` gets) and only then replaces `pkg/openapi`, so a regeneration does not show formatting-only changes. Files the generator should not write are listed in `scripts/openapi-generator-ignore` (the Task copies it into the output directory as `.openapi-generator-ignore`). The generator container runs with the caller's uid/gid (`--user`), otherwise the output is owned by root on Linux. The `openapi-drift` CI job (`.github/workflows/build.yml`) reruns the task and fails when `pkg/openapi` differs from the committed tree, so commit the regenerated client together with any change to the spec, the jq filter, the ignore list, the compat template or the generator settings.
 
 `task` is the task runner ([Taskfile.yml](Taskfile.yml)). Install it with `go install github.com/go-task/task/v3/cmd/task@latest` or via your package manager. `task lint`/`task fmt` run golangci-lint inside Docker (`golangci/golangci-lint:v2.15.0`) — no local install required, but Docker must be running. Podman works too: put a `docker` symlink to `podman` first on `PATH` — the Taskfile calls `docker` by name. File tasks use plain `mkdir`/`rm`/`cp`/`mv`/`test`; on Windows run Task from WSL/Git Bash or set `TASK_CORE_UTILS=1` (Task's built-in coreutils).
 
@@ -123,7 +129,9 @@ The suite skips itself when no credentials are configured.
 - Quality gate polling uses a ticker (`time.NewTicker`) — the channel must be selected on, never `default`. The caller's `ctx` must be forwarded into each poll iteration. A failed/non-PASSED quality gate exits with **exit code 10** (`cli.Exit(..., 10)` in `quality_gate.go`); this is depended on by CI pipelines — do not change it casually.
 - Log batch goroutines inside the `test2json` reporter are managed with `errgroup.Group` (not `sync.WaitGroup`). Errors surface at `errGroup.Wait()` in `receive()`.
 - `pkg/openapi/` is regenerated from `openapi-modified.json`. `openapi-modified.json` is a git-ignored derived file: never edit it, change `reportportal-api-docs.json` or `scripts/openapi-preprocess.jq` instead.
-- `report test2json` parses `go test -json` output (see `internal/commands/report.go`'s `testEvent` struct). As of **Go 1.27**, `test2json` annotates `"action":"output"` events with an `OutputType` field (`"frame"`, `"error"`, `"error-continue"`, or blank) and `"action":"fail"` events with `FailedBuild` when the failure was a build failure. The repo's `testEvent` struct captures both fields; `logLevelForOutputType` promotes `error`/`error-continue` output to `ERROR`-level RP logs, and `shouldMergeOutput` merges `error-continue` (or, for pre-1.27 streams with no `OutputType`, tab-indented) chunks into the previous log entry. `FailedBuild` is parsed but not currently acted on. See `report.go` and `report_log_test.go` for the full logic and test coverage. **Note:** despite the pre-existing fields (`time`, `action`, etc.) being tagged with lowercase `json:"..."` names while `OutputType`/`FailedBuild` use exact-case tags, `encoding/json.Unmarshal`'s case-insensitive fallback makes both work correctly against the real (PascalCase) `go test -json` wire format — this is a cosmetic inconsistency, not a bug.
+- `report test2json` parses `go test -json` output (see `internal/commands/reporter.go`'s `testEvent` struct). As of **Go 1.27**, `test2json` annotates `"action":"output"` events with an `OutputType` field (`"frame"`, `"error"`, `"error-continue"`, or blank) and `"action":"fail"` events with `FailedBuild` when the failure was a build failure. The repo's `testEvent` struct captures both fields; `logLevelForOutputType` promotes `error`/`error-continue` output to `ERROR`-level RP logs, and `shouldMergeOutput` merges `error-continue` (or, for pre-1.27 streams with no `OutputType`, tab-indented) chunks into the previous log entry. `FailedBuild` is parsed but not currently acted on. See `reporter.go` and `report_log_test.go` for the full logic and test coverage. **Note:** despite the pre-existing fields (`time`, `action`, etc.) being tagged with lowercase `json:"..."` names while `OutputType`/`FailedBuild` use exact-case tags, `encoding/json.Unmarshal`'s case-insensitive fallback makes both work correctly against the real (PascalCase) `go test -json` wire format — this is a cosmetic inconsistency, not a bug.
+- `report test2json` reports tests as `STEP` items (subtests nested under their parent `STEP`), not `TEST`: ReportPortal counts execution statistics and assigns "To Investigate" only for `STEP` items without children. Don't switch them back to `TEST`.
+- `ReportingClient.SaveLog` sends a one-entry multipart batch: a plain JSON body on `/log` is deprecated in ReportPortal 6.x.
 - `Statuses.Canceled` (Go identifier, American spelling) serializes to the string `"CANCELLED"` (British spelling, matching the ReportPortal API) — don't "fix" the string value to match the identifier.
 - Generated types use long fully-qualified names (`ComEpamReportportal...`); short names (`StartLaunchRQ`, `PageMetadata`, …) are type aliases kept for backward compatibility in `scripts/openapi-compat/compat.go.tmpl`, which `task generate-openapi-client` copies to `pkg/openapi/compat.go`. If a regenerated spec renames a type, `go build` fails in `compat.go` — fix the template. An alias must point to the type with the same meaning, not just one that compiles: e.g. `LaunchResource` is the reporting model, while launch list/get endpoints return `LaunchViewModel` / `PageLaunchViewModel`.
 
@@ -147,4 +155,4 @@ Before considering a change done:
 2. `task test` (or `go test -cover ./...` if Docker/Task aren't available)
 3. `task e2e` when the change affects what is sent to ReportPortal (needs credentials, writes to the configured project)
 4. `task lint` (or `golangci-lint run ./...` if you have it installed locally with the pinned config)
-5. For anything touching `report test2json` / `internal/commands/report.go`: generate real `go test -json` output from the installed Go toolchain and diff its shape against the `testEvent` struct and `report_log_test.go` fixtures rather than relying on release notes alone — Go's JSON stream format is a better source of truth than prose docs.
+5. For anything touching `report test2json` / `internal/commands/report.go` / `reporter.go`: generate real `go test -json` output from the installed Go toolchain and diff its shape against the `testEvent` struct and `report_log_test.go` fixtures rather than relying on release notes alone — Go's JSON stream format is a better source of truth than prose docs.

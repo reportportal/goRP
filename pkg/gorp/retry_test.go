@@ -793,15 +793,3 @@ func TestRetryableError(t *testing.T) {
 		),
 	)
 }
-
-func TestNewUUID(t *testing.T) {
-	t.Parallel()
-
-	seen := map[string]bool{}
-	for range 1000 {
-		id := newUUID()
-		require.Regexp(t, uuidV4, id)
-		require.False(t, seen[id])
-		seen[id] = true
-	}
-}

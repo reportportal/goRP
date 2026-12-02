@@ -87,6 +87,8 @@ type reporter struct {
 	reportEmpty   bool
 	// skippedIssue keeps skipped tests "To Investigate" (true, ReportPortal's default) or marks them "No Defect"
 	skippedIssue bool
+	// legacyItems reports tests as before: TEST items, subtests flat under the package suite (deprecated)
+	legacyItems bool
 	// launchLink is the UI link of the finished launch, as returned by ReportPortal
 	launchLink  string
 	description string
@@ -104,6 +106,7 @@ type reporter struct {
 type reporterOptions struct {
 	reportEmpty  bool
 	skippedIssue bool
+	legacyItems  bool
 	agentVersion string
 	attributes   []string
 	description  string
@@ -143,9 +146,14 @@ func newReporter(
 		rerun:            opts.rerun || opts.rerunOf != "",
 		rerunOf:          opts.rerunOf,
 		agentVersion:     opts.agentVersion,
+		legacyItems:      opts.legacyItems,
 	}
 	if r.mode == "" {
 		r.mode = gorppkg.LaunchModes.Default
+	}
+	if opts.legacyItems {
+		slog.Warn("--legacy-test-items is deprecated and will be removed in v6: " +
+			"ReportPortal shows no statistics for TEST items")
 	}
 	r.errGroup.SetLimit(maxLogBatchesInFlight)
 
@@ -283,6 +291,11 @@ func (r *reporter) startSuite(ev *testEvent) (string, error) {
 func (r *reporter) startTest(ev *testEvent) error {
 	testID := r.getTestName(ev)
 	parentTest, name := r.parentOf(ev)
+	itemType := gorppkg.TestItemTypes.Step
+	if r.legacyItems {
+		// as before: every test, subtests included, is a TEST under the package suite, named by its full name
+		parentTest, name, itemType = "", ev.Test, gorppkg.TestItemTypes.Test
+	}
 	parentID := r.tests[parentTest]
 	if parentTest == "" {
 		suiteID, found := r.suites[ev.Package]
@@ -306,7 +319,7 @@ func (r *reporter) startTest(ev *testEvent) error {
 		UniqueId:   openapi.PtrString(testID),
 		CodeRef:    openapi.PtrString(testID),
 		TestCaseId: openapi.PtrString(testID),
-		Type:       string(gorppkg.TestItemTypes.Step),
+		Type:       string(itemType),
 		Retry:      openapi.PtrBool(false),
 	})
 	if err != nil {

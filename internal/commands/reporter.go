@@ -128,9 +128,9 @@ type reporter struct {
 	// rerun reports into an existing launch: the latest one with the same name, or rerunOf if set
 	rerun   bool
 	rerunOf string
-	// joined is the existing launch the results are reported into (--launch-uuid). It belongs to
-	// somebody else: the reporter neither starts nor finishes it. Nil when the reporter owns the launch.
-	joined *gorppkg.LaunchInfo
+	// existing is the launch the results are appended to (`report append`). It belongs to somebody
+	// else: the reporter neither starts nor finishes it. Nil when the reporter owns the launch.
+	existing *gorppkg.LaunchInfo
 	// started is set once the first event has been seen
 	started bool
 	// parameters are the parameters of the started tests: those of their own name ("size=64") and
@@ -160,8 +160,9 @@ type reporterOptions struct {
 	// rerun reports into the latest launch with the same name; rerunOf names the launch and implies rerun
 	rerun   bool
 	rerunOf string
-	// joined is the existing launch to report into; nil to start (and finish) a launch
-	joined *gorppkg.LaunchInfo
+	// existing is the launch to append to: the reporter does not start or finish it, and on interrupt
+	// finishes only its own items. Nil to start (and finish) a launch.
+	existing *gorppkg.LaunchInfo
 	// retries reports repeated runs of a test as retries
 	retries bool
 }
@@ -206,9 +207,9 @@ func newReporter(
 	if r.mode == "" {
 		r.mode = gorppkg.LaunchModes.Default
 	}
-	if opts.joined != nil {
-		r.joined = opts.joined
-		r.launchUUID = opts.joined.UUID
+	if opts.existing != nil {
+		r.existing = opts.existing
+		r.launchUUID = opts.existing.UUID
 	}
 	return r
 }
@@ -292,8 +293,8 @@ func (r *reporter) receive() error {
 		return fmt.Errorf("reporting logs: %w", err)
 	}
 
-	// finish launch if started; a joined launch is finished by whoever started it
-	if r.started && r.joined == nil {
+	// finish launch if started; a launch appended to is finished by whoever started it
+	if r.started && r.existing == nil {
 		status := gorppkg.Statuses.Passed
 		if r.launchFailed() {
 			status = gorppkg.Statuses.Failed
@@ -339,8 +340,8 @@ func (r *reporter) interrupt(endTime time.Time) {
 			slog.Warn("unable to finish interrupted item", "item", id, "error", err)
 		}
 	}
-	// a joined launch is not ours to finish: other reporters may still be writing to it
-	if r.joined != nil {
+	// a launch appended to is not ours to finish: other reporters may still be writing to it
+	if r.existing != nil {
 		return
 	}
 	if err := r.finishLaunch(ctx, gorppkg.Statuses.Interrupted, endTime); err != nil {
@@ -348,20 +349,20 @@ func (r *reporter) interrupt(endTime time.Time) {
 	}
 }
 
-// begin starts the launch when the first event arrives, or checks that the launch to join can take it.
+// begin starts the launch when the first event arrives, or checks that the launch to append to can take it.
 func (r *reporter) begin(startTime time.Time) error {
-	if r.joined == nil {
+	if r.existing == nil {
 		return r.startLaunch(startTime)
 	}
 	// ReportPortal accepts an item that starts before its launch and then drops it without telling
 	// the client, so this is the only place where the user can learn about it.
-	if startTime.Before(r.joined.StartTime) {
+	if startTime.Before(r.existing.StartTime) {
 		return fmt.Errorf(
 			"%w: the first event is at %s, launch %s starts at %s",
 			errEventsBeforeLaunch,
 			startTime.Format(time.RFC3339Nano),
-			r.joined.UUID,
-			r.joined.StartTime.Format(time.RFC3339Nano),
+			r.existing.UUID,
+			r.existing.StartTime.Format(time.RFC3339Nano),
 		)
 	}
 	return nil

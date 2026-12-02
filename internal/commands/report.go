@@ -11,8 +11,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
-	"time"
 
 	"github.com/urfave/cli/v3"
 
@@ -31,6 +31,7 @@ var (
 		Usage: "Reports input to report portal",
 		Commands: []*cli.Command{
 			reportTest2JsonCommand,
+			reportAppendCommand,
 			startLaunchCommand,
 			startTestCommand,
 			reportLogCommand,
@@ -42,26 +43,13 @@ var (
 	reportTest2JsonCommand = &cli.Command{
 		Name:  "test2json",
 		Usage: "Input format: test2json",
-		Flags: []cli.Flag{
-			&cli.StringFlag{
-				Name:    "file",
-				Aliases: []string{"f"},
-				Usage:   "File Name",
-				Sources: cli.EnvVars("FILE"),
-			},
+		Flags: slices.Concat(test2jsonItemFlags(), []cli.Flag{
 			&cli.StringFlag{
 				Name:    "launchName",
 				Aliases: []string{"ln"},
 				Usage:   "Launch Name",
 				Sources: cli.EnvVars("LAUNCH_NAME"),
 				Value:   "gorp launch",
-			},
-			&cli.BoolFlag{
-				Name:    "reportEmptyPkg",
-				Aliases: []string{"ep"},
-				Usage:   "Whether empty packages need to be reported. Default is false",
-				Sources: cli.EnvVars("REPORT_EMPTY_PKG"),
-				Value:   false,
 			},
 			attrFlag(
 				"Launch attribute with format 'key:value'. Omitting a ':' separator will tag the launch with the value.",
@@ -88,26 +76,6 @@ var (
 				Usage:   "UUID of the launch to rerun; implies --rerun",
 				Sources: cli.EnvVars("LAUNCH_RERUN_OF"),
 			},
-			&cli.StringFlag{
-				Name: "launch-uuid",
-				Usage: "Report into this existing launch instead of starting a new one. " +
-					"The launch is neither started nor finished: finish it with 'report finish-launch'",
-			},
-			&cli.BoolFlag{
-				Name: "skipped-issue",
-				Usage: "Whether skipped tests are 'To Investigate' (true, ReportPortal's default) " +
-					"or 'No Defect' (false)",
-				Sources: cli.EnvVars("SKIPPED_ISSUE"),
-				Value:   true,
-			},
-			&cli.BoolFlag{
-				Name: "retries",
-				Usage: "Report a test that runs again in the same input (go test -count=N, gotestsum --rerun-fails) " +
-					"as a retry of its previous run: only the last run is counted. " +
-					"With false every run is a test item of its own",
-				Sources: cli.EnvVars("REPORT_RETRIES"),
-				Value:   true,
-			},
 			&cli.BoolFlag{
 				Name:  "print-launch-uuid",
 				Usage: "Print launch UUID and link to console",
@@ -122,17 +90,67 @@ var (
 			},
 			argQualityGateTimeout,
 			argQualityGateCheckInterval,
-		},
+		}),
 		Action: reportTest2Json,
 	}
+
+	reportAppendCommand = &cli.Command{
+		Name: "append",
+		Usage: "Input format: test2json. Reports the tests into an existing launch, " +
+			"without starting or finishing it (finish it with 'report finish-launch')",
+		Flags:  slices.Concat([]cli.Flag{launchUUIDFlag()}, test2jsonItemFlags()),
+		Action: withConfig(reportAppend),
+	}
 )
+
+// test2jsonItemFlags are the flags of `report test2json` and `report append`: the input and how its
+// tests are reported. The flags that describe the launch belong to `report test2json` only. A
+// constructor, so that every command owns its flag instances.
+func test2jsonItemFlags() []cli.Flag {
+	return []cli.Flag{
+		&cli.StringFlag{
+			Name:    "file",
+			Aliases: []string{"f"},
+			Usage:   "File Name",
+			Sources: cli.EnvVars("FILE"),
+		},
+		&cli.BoolFlag{
+			Name:    "reportEmptyPkg",
+			Aliases: []string{"ep"},
+			Usage:   "Whether empty packages need to be reported. Default is false",
+			Sources: cli.EnvVars("REPORT_EMPTY_PKG"),
+			Value:   false,
+		},
+		&cli.BoolFlag{
+			Name: "skipped-issue",
+			Usage: "Whether skipped tests are 'To Investigate' (true, ReportPortal's default) " +
+				"or 'No Defect' (false)",
+			Sources: cli.EnvVars("SKIPPED_ISSUE"),
+			Value:   true,
+		},
+		&cli.BoolFlag{
+			Name: "retries",
+			Usage: "Report a test that runs again in the same input (go test -count=N, gotestsum --rerun-fails) " +
+				"as a retry of its previous run: only the last run is counted. " +
+				"With false every run is a test item of its own",
+			Sources: cli.EnvVars("REPORT_RETRIES"),
+			Value:   true,
+		},
+	}
+}
+
+// itemOptions are the reporter options set by test2jsonItemFlags.
+func itemOptions(cmd *cli.Command) reporterOptions {
+	return reporterOptions{
+		reportEmpty:  cmd.Bool("reportEmptyPkg"),
+		skippedIssue: cmd.Bool("skipped-issue"),
+		retries:      cmd.Bool("retries"),
+	}
+}
 
 func reportTest2Json(ctx context.Context, cmd *cli.Command) error {
 	cfg, err := getConfig(cmd)
 	if err != nil {
-		return err
-	}
-	if err = validateJoinFlags(cmd); err != nil {
 		return err
 	}
 
@@ -165,7 +183,7 @@ func reportTest2Json(ctx context.Context, cmd *cli.Command) error {
 	return nil
 }
 
-// reportLaunch reports the test2json input as a launch and returns its UUID and UI link.
+// reportLaunch reports the test2json input as a new launch and returns its UUID and UI link.
 func reportLaunch(
 	ctx context.Context,
 	cfg *clientConfig,
@@ -177,32 +195,83 @@ func reportLaunch(
 		return "", "", err
 	}
 
-	rpClient := buildReportingClient(ctx, cfg)
+	opts := itemOptions(cmd)
+	opts.agentVersion = agentVersion(cmd)
+	opts.attributes = cmd.StringSlice("attr")
+	opts.description = cmd.String("description")
+	opts.mode = mode
+	opts.rerun = cmd.Bool("rerun")
+	opts.rerunOf = cmd.String("rerun-of")
 
-	// an existing launch is checked before the input is read: nothing can be reported into a launch
-	// the server does not know
-	joined, err := findLaunchToJoin(
-		ctx, rpClient, cmd.String("launch-uuid"), joinLaunchWait, joinLaunchPollInterval,
+	rep, err := runReporter(
+		ctx,
+		buildReportingClient(ctx, cfg),
+		cmd,
+		cmd.String("launchName"),
+		opts,
 	)
 	if err != nil {
 		return "", "", err
 	}
+	return rep.launchUUID, rep.launchLink, nil
+}
 
+// reportAppend reports the test2json input into the existing launch of --launch-uuid. The launch is
+// neither started nor finished, also not on interrupt: only the items of this command are finished.
+func reportAppend(ctx context.Context, cfg *clientConfig, cmd *cli.Command) (struct{}, error) {
+	rpClient := buildReportingClient(ctx, cfg)
+
+	// the reporting API accepts items for an unknown launch and drops them later without telling the
+	// client, so the launch is looked up before the input is read
+	launch, err := lookUpLaunch(ctx, rpClient, cmd.String("launch-uuid"))
+	if err != nil {
+		return struct{}{}, err
+	}
+
+	opts := itemOptions(cmd)
+	opts.existing = launch
+	_, err = runReporter(ctx, rpClient, cmd, "", opts)
+
+	return struct{}{}, err
+}
+
+// lookUpLaunch returns the launch with the given UUID, and warns when it is no longer in progress.
+func lookUpLaunch(
+	ctx context.Context,
+	client *gorppkg.ReportingClient,
+	uuid string,
+) (*gorppkg.LaunchInfo, error) {
+	launch, err := client.GetLaunchByUUID(ctx, uuid)
+	if err != nil {
+		var httpErr *gorppkg.HTTPError
+		if errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusNotFound {
+			return nil, fmt.Errorf(
+				"launch %s not found: it does not exist in the project, or it is not created yet "+
+					"(ReportPortal creates a launch asynchronously after 'report start-launch' returns): %w",
+				uuid, err,
+			)
+		}
+		return nil, fmt.Errorf("looking up launch %s: %w", uuid, err)
+	}
+	if launch.Status != launchStatusInProgress {
+		slog.Warn("the launch is not in progress: ReportPortal accepts the results, "+
+			"but does not update the status of a finished launch",
+			"launch", uuid, "status", launch.Status)
+	}
+	return launch, nil
+}
+
+// runReporter feeds the input of the command (--file or stdin) to a reporter and waits until the
+// reporter has finished. It returns the reporter for its results.
+func runReporter(
+	ctx context.Context,
+	client *gorppkg.ReportingClient,
+	cmd *cli.Command,
+	launchName string,
+	opts reporterOptions,
+) (*reporter, error) {
 	input := make(chan *testEvent)
-
-	rep := newReporter(ctx, input, rpClient, cmd.String("launchName"), reporterOptions{
-		reportEmpty:  cmd.Bool("reportEmptyPkg"),
-		skippedIssue: cmd.Bool("skipped-issue"),
-		agentVersion: agentVersion(cmd),
-		attributes:   cmd.StringSlice("attr"),
-		description:  cmd.String("description"),
-		mode:         mode,
-		rerun:        cmd.Bool("rerun"),
-		rerunOf:      cmd.String("rerun-of"),
-		joined:       joined,
-		// a command without the flag (tests) reports every run on its own, as before the flag existed
-		retries: cmd.Bool("retries"),
-	})
+	rep := newReporter(ctx, input, client, launchName, opts)
 
 	// start reporting in a separate goroutine.
 	// recvErr is written before done is closed, so it is safe to read once done is closed.
@@ -221,99 +290,12 @@ func reportLaunch(
 	// reporter errors take precedence: they are the reason the input might have been abandoned
 	if recvErr != nil {
 		slog.Error("input processing interrupted", "error", recvErr)
-		return "", "", recvErr
+		return nil, recvErr
 	}
 	if readErr != nil {
-		return "", "", readErr
+		return nil, readErr
 	}
-	return rep.launchUUID, rep.launchLink, nil
-}
-
-// launchStartFlags are the flags that describe a launch to start; they mean nothing for --launch-uuid.
-var launchStartFlags = []string{"launchName", "attr", "description", "mode"}
-
-// validateJoinFlags rejects the flag combinations that cannot work with --launch-uuid, before
-// anything is read or sent.
-func validateJoinFlags(cmd *cli.Command) error {
-	if cmd.String("launch-uuid") == "" {
-		return nil
-	}
-	if cmd.Bool("rerun") || cmd.String("rerun-of") != "" {
-		return cli.Exit("--launch-uuid cannot be combined with --rerun or --rerun-of: "+
-			"the launch exists already, there is nothing to start", 1)
-	}
-	if cmd.Bool("quality-gate-check") {
-		return cli.Exit(
-			"--launch-uuid cannot be combined with --quality-gate-check: the launch is not "+
-				"finished by this command, and its quality gate is calculated only once it is finished. "+
-				"Run 'gorp quality-gate check --launch-uuid <uuid>' after 'gorp report finish-launch'",
-			1,
-		)
-	}
-	for _, name := range launchStartFlags {
-		if cmd.IsSet(name) {
-			slog.Warn(
-				"flag is ignored with --launch-uuid: the launch exists already",
-				"flag",
-				"--"+name,
-			)
-		}
-	}
-	return nil
-}
-
-const (
-	// joinLaunchWait is how long a launch that was just started may stay unknown to the server:
-	// launches are created asynchronously.
-	joinLaunchWait = 10 * time.Second
-	// joinLaunchPollInterval is the pause between the lookups of a launch that is not found yet.
-	joinLaunchPollInterval = time.Second
-)
-
-// findLaunchToJoin looks up the launch of --launch-uuid; the result is nil when uuid is empty.
-//
-// The reporting API does not check the launch: it accepts items for an unknown launch UUID and drops
-// them later, without telling the client. A launch that is not found is looked up again every
-// interval for the wait time, since `report start-launch` returns before the server has created the
-// launch. Any other error fails at once.
-func findLaunchToJoin(
-	ctx context.Context,
-	client *gorppkg.ReportingClient,
-	uuid string,
-	wait, interval time.Duration,
-) (*gorppkg.LaunchInfo, error) {
-	if uuid == "" {
-		return nil, nil //nolint:nilnil // no launch to join is not an error
-	}
-	// the wait limits the retries, not a lookup that is under way: a slow answer must not be
-	// reported as a launch that does not exist
-	deadline := time.NewTimer(wait)
-	defer deadline.Stop()
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-
-	for {
-		launch, err := client.GetLaunchByUUID(ctx, uuid)
-		if err == nil {
-			if launch.Status != launchStatusInProgress {
-				slog.Warn("the launch is not in progress: ReportPortal accepts the results, "+
-					"but does not update the status of a finished launch",
-					"launch", uuid, "status", launch.Status)
-			}
-			return launch, nil
-		}
-		var httpErr *gorppkg.HTTPError
-		if !errors.As(err, &httpErr) || httpErr.StatusCode != http.StatusNotFound {
-			return nil, fmt.Errorf("looking up launch %s: %w", uuid, err)
-		}
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-deadline.C:
-			return nil, fmt.Errorf("launch %s not found: %w", uuid, err)
-		case <-ticker.C:
-		}
-	}
+	return rep, nil
 }
 
 // test2jsonLaunchMode validates the --mode value of `report test2json` (case-insensitive). ReportPortal

@@ -40,14 +40,15 @@ func shardEvents(start time.Time, pkg, test, action string) string {
 	}, "\n") + "\n"
 }
 
-// Sharded CI: one job starts the launch, every shard reports its part with --launch-uuid, the last job
-// finishes the launch. No shard may start or finish the launch.
-func TestReportTest2JSON_TwoShardsIntoOneLaunch(t *testing.T) {
+// Sharded CI: one job starts the launch, every shard reports its part with `report append`, the last
+// job finishes the launch. No shard may start or finish the launch.
+func TestReportAppend_TwoShardsIntoOneLaunch(t *testing.T) {
 	e := newEnv(t)
 	name := uniqueName(t)
 
 	launchUUID := runGorp(t, "report", "start-launch", "--name", name).requireOK(t).firstLine()
 	require.NotEmpty(t, launchUUID)
+	// report append looks the launch up once: wait until the server has created it
 	running := e.findLaunch(t, name, nil)
 
 	start := time.Now()
@@ -67,15 +68,14 @@ func TestReportTest2JSON_TwoShardsIntoOneLaunch(t *testing.T) {
 	var wg sync.WaitGroup
 	for i, file := range shards {
 		wg.Go(func() {
-			results[i] = runGorp(t, "report", "test2json", "--file", file,
-				"--launch-uuid", launchUUID, "--print-launch-uuid")
+			results[i] = runGorp(t, "report", "append", "--file", file,
+				"--launch-uuid", launchUUID)
 		})
 	}
 	wg.Wait()
 	for _, res := range results {
 		res.requireOK(t)
-		assert.Equal(t, "ReportPortal Launch UUID: "+launchUUID, strings.TrimSpace(res.stdout),
-			"the joined launch is printed; there is no link before the launch is finished")
+		assert.Empty(t, strings.TrimSpace(res.stdout), "append prints nothing")
 	}
 
 	items := e.finishedItems(t, running.Id, 4) // two suites, two tests: all in the one launch
@@ -118,12 +118,12 @@ func TestReportTest2JSON_TwoShardsIntoOneLaunch(t *testing.T) {
 
 // The reporting API accepts items for an unknown launch and drops them later, so the UUID is checked
 // before anything is reported.
-func TestReportTest2JSON_UnknownLaunchUUID(t *testing.T) {
+func TestReportAppend_UnknownLaunchUUID(t *testing.T) {
 	newEnv(t)
 	input := writeFile(t, "events.jsonl",
 		shardEvents(time.Now(), "example.com/e2e", "TestNeverReported", "pass"))
 
-	res := runGorp(t, "report", "test2json", "--file", input,
+	res := runGorp(t, "report", "append", "--file", input,
 		"--launch-uuid", "00000000-0000-0000-0000-000000000000")
 
 	assert.NotZero(t, res.exitCode, res.String())

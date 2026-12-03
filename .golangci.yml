@@ -34,10 +34,10 @@ formatters:
       sections:
         - standard # Standard section: captures all standard packages.
         - default # Default section: contains all imports that could not be matched to another section type.
-        - prefix(github.com/reportportal/goRP/v5)
+        - prefix(github.com/reportportal/goRP/v6)
     goimports:
       local-prefixes:
-        - github.com/reportportal/goRP/v5
+        - github.com/reportportal/goRP/v6
     gofumpt:
-      module-path: github.com/reportportal/goRP/v5
+      module-path: github.com/reportportal/goRP/v6
       extra-rules: true

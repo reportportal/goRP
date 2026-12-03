@@ -11,7 +11,7 @@ import (
 
 	"github.com/urfave/cli/v3"
 
-	rp "github.com/reportportal/goRP/v5/internal/commands"
+	rp "github.com/reportportal/goRP/v6/internal/commands"
 )
 
 var (

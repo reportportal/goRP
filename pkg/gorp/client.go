@@ -11,7 +11,7 @@ import (
 	"golang.org/x/oauth2"
 	"resty.dev/v3"
 
-	"github.com/reportportal/goRP/v5/pkg/openapi"
+	"github.com/reportportal/goRP/v6/pkg/openapi"
 )
 
 const defaultHTTPTimeout = 30 * time.Second

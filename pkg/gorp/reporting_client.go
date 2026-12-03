@@ -9,7 +9,7 @@ import (
 
 	"resty.dev/v3"
 
-	"github.com/reportportal/goRP/v5/pkg/openapi"
+	"github.com/reportportal/goRP/v6/pkg/openapi"
 )
 
 // ReportingClient is ReportPortal Reporting REST API Client

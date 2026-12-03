@@ -36,8 +36,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/reportportal/goRP/v5/pkg/gorp"
-	"github.com/reportportal/goRP/v5/pkg/openapi"
+	"github.com/reportportal/goRP/v6/pkg/gorp"
+	"github.com/reportportal/goRP/v6/pkg/openapi"
 )
 
 // Minimal views of the items and logs the tests assert on. The generated client can't be used for
@@ -127,7 +127,7 @@ func run(m *testing.M) int {
 		name += ".exe"
 	}
 	gorpBinary = filepath.Join(dir, name)
-	out, err := exec.Command("go", "build", "-o", gorpBinary, "github.com/reportportal/goRP/v5").
+	out, err := exec.Command("go", "build", "-o", gorpBinary, "github.com/reportportal/goRP/v6").
 		CombinedOutput()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "e2e: building gorp failed: %v\n%s", err, out)

@@ -12,7 +12,7 @@ import (
 	"github.com/urfave/cli/v3"
 	"golang.org/x/oauth2"
 
-	"github.com/reportportal/goRP/v5/pkg/gorp"
+	"github.com/reportportal/goRP/v6/pkg/gorp"
 )
 
 type clientConfig struct {

@@ -1,4 +1,4 @@
-module github.com/reportportal/goRP/v5
+module github.com/reportportal/goRP/v6
 
 go 1.27.0
 

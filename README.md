@@ -53,7 +53,7 @@ Exit code `10` means the quality gate failed; see [Exit Codes](#exit-codes).
 ### go install
 
 ```sh
-go install github.com/reportportal/goRP/v5@latest
+go install github.com/reportportal/goRP/v6@latest
 ```
 
 > `go install` names the binary after the module (`goRP`), while this README and the release archives use `gorp`.
@@ -461,7 +461,7 @@ Exits with code `10` if the quality gate status is not `PASSED`. See [Exit Codes
     GORP_API_KEY: ${{ secrets.RP_API_KEY }}
     GORP_PROJECT: my_project
   run: |
-    go install github.com/reportportal/goRP/v5@latest
+    go install github.com/reportportal/goRP/v6@latest
     ln -s "$(go env GOPATH)/bin/goRP" "$(go env GOPATH)/bin/gorp"
     go test -json ./... | gorp report test2json \
       --host https://reportportal.example.com \
@@ -490,7 +490,7 @@ Exit code `10` from the last command signals a quality gate failure to your CI s
 Import `pkg/gorp` to report results programmatically from your own Go code.
 
 ```sh
-go get github.com/reportportal/goRP/v5
+go get github.com/reportportal/goRP/v6
 ```
 
 ### Reporting client
@@ -503,8 +503,8 @@ import (
     "net/url"
     "time"
 
-    "github.com/reportportal/goRP/v5/pkg/gorp"
-    "github.com/reportportal/goRP/v5/pkg/openapi"
+    "github.com/reportportal/goRP/v6/pkg/gorp"
+    "github.com/reportportal/goRP/v6/pkg/openapi"
 )
 
 func report(ctx context.Context) error {

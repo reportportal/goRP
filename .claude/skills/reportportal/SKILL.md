@@ -353,7 +353,7 @@ command errors with "either IDs or filter must be provided".
 ## Using the Go library directly (`pkg/gorp`)
 
 For programmatic reporting (not shelling out to `gorp`), use `ReportingClient` from
-`github.com/reportportal/goRP/v5/pkg/gorp`:
+`github.com/reportportal/goRP/v6/pkg/gorp`:
 
 ```go
 ctx := context.Background()

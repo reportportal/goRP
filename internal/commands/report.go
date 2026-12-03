@@ -13,7 +13,7 @@ import (
 
 	"github.com/urfave/cli/v3"
 
-	gorppkg "github.com/reportportal/goRP/v5/pkg/gorp"
+	gorppkg "github.com/reportportal/goRP/v6/pkg/gorp"
 )
 
 // agentName identifies gorp in the "agent" system attribute of the launches it reports.

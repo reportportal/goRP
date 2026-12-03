@@ -44,6 +44,7 @@ Exit code `10` means the quality gate failed; see [Exit Codes](#exit-codes).
 6. [Environment Variables](#environment-variables)
 7. [Exit Codes](#exit-codes)
 8. [Compatibility](#compatibility)
+   - [Upgrading from v5](#upgrading-from-v5)
 9. [Development](#development)
 
 ---
@@ -637,6 +638,16 @@ all, err := client.GetAllLaunchesByFilterString(ctx, "my_project",
 ## Compatibility
 
 This version of the client targets ReportPortal **26.1+** (organizations API, TMS). For older ReportPortal versions use goRP **v5.2.x**.
+
+### Upgrading from v5
+
+- **Module path.** Import `github.com/reportportal/goRP/v6/...` instead of `.../goRP/v5/...`, and install the CLI with
+  `go install github.com/reportportal/goRP/v6@latest`. The v5 module stays available for existing users.
+- **`GORP_UUID` and `--uuid` are removed.** Use `GORP_API_KEY` / `--api-key` (or `-u`). In v5 they logged a deprecation warning.
+- **`--legacy-test-items` / `LEGACY_TEST_ITEMS` are removed.** `report test2json` reports every test as a `STEP` and
+  nests subtests under their parent test, so ReportPortal counts statistics for every test case. `uniqueId`,
+  `codeRef` and `testCaseId` keep the full test path, so history continues from v5 launches. Dashboards and filters
+  that select items by type `TEST` or by a subtest's full name need updating.
 
 ---
 

@@ -246,7 +246,6 @@ the reporter; to fully decouple them, write the stream to a file and report it a
 | `--rerun-of` | | `LAUNCH_RERUN_OF` | | UUID of the launch to rerun. Implies `--rerun`. |
 | `--reportEmptyPkg` | `--ep` | `REPORT_EMPTY_PKG` | `false` | Report packages with no test files |
 | `--skipped-issue` | | `SKIPPED_ISSUE` | `true` | Whether skipped tests are "To Investigate" (`true`, ReportPortal's default) or "No Defect" (`false`) |
-| `--legacy-test-items` | | `LEGACY_TEST_ITEMS` | `false` | Deprecated, removed in v6: report tests the old way, as `TEST` items with subtests flat under the package suite. ReportPortal shows no statistics for such launches |
 | `--print-launch-uuid` | | | `false` | Print `ReportPortal Launch UUID: <uuid>` and `ReportPortal Launch: <url>` to stdout after reporting |
 | `--quality-gate-check` | `--qgc` | `QUALITY_GATE_CHECK` | `false` | Poll for quality gate result after reporting; exits `10` on failure |
 | `--quality-gate-timeout` | `--qgt` | `QUALITY_GATE_TIMEOUT` | `1m` | Maximum time to wait for quality gate |
@@ -256,12 +255,6 @@ Each package is a `SUITE`. Each test is a `STEP`, and a subtest (`t.Run`) is a `
 so ReportPortal counts every test case once: a test with subtests is not counted itself. Tests skipped with
 `t.Skip` are reported as `SKIPPED`. The launch carries the system attributes `agent` (`gorp|<version>`), `os`, `go`
 and `skippedIssue`. With `--print-launch-uuid`, the launch link is printed too, as `ReportPortal Launch: <url>`.
-
-Earlier versions reported every test, subtests included, as a `TEST` item directly under the package suite, named by
-its full name (`TestTable/a`). ReportPortal counts no statistics for `TEST` items, so those launches showed none.
-`uniqueId`, `codeRef` and `testCaseId` keep the full test path, so test history continues across the change. Dashboards
-and filters that select items by type `TEST` or by a subtest's full name need updating. To keep the old shape for now,
-pass `--legacy-test-items` (deprecated, removed in v6).
 
 **Usage analytics.** Like the other ReportPortal clients, `report test2json` and `report start-launch` send one
 anonymous event to Google Analytics when they start a launch (client and agent names and versions, the Go version,
@@ -616,7 +609,6 @@ all, err := client.GetAllLaunchesByFilterString(ctx, "my_project",
 | `REPORT_EMPTY_PKG` | `--reportEmptyPkg` | Report packages with no tests |
 | `AGENT_NO_ANALYTICS` | | Any value turns off the anonymous usage event sent on a launch start (see [report test2json](#report-test2json)) |
 | `SKIPPED_ISSUE` | `--skipped-issue` | Skipped tests are "To Investigate" (`true`) or "No Defect" (`false`) |
-| `LEGACY_TEST_ITEMS` | `--legacy-test-items` | Deprecated: report tests the old way (`TEST` items, subtests flat) |
 | `QUALITY_GATE_CHECK` | `--quality-gate-check` | Enable quality gate check after report |
 | `QUALITY_GATE_TIMEOUT` | `--quality-gate-timeout` | Quality gate poll timeout (e.g. `2m`) |
 | `QUALITY_GATE_CHECK_INTERVAL` | `--quality-gate-check-interval` | Quality gate poll interval (e.g. `5s`) |

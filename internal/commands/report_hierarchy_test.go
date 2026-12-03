@@ -185,37 +185,6 @@ func TestReportLaunch_TestsAreStepsAndSubtestsNest(t *testing.T) {
 	}
 }
 
-// --legacy-test-items keeps the old shape: every test, subtests included, is a TEST under the suite.
-func TestReportLaunch_LegacyTestItems(t *testing.T) {
-	t.Parallel()
-
-	rec, srv := newHierarchyServer(t, "proj")
-	file := writeEventLines(t,
-		event("run", "TestTable"),
-		event("run", "TestTable/a"),
-		event("run", "TestTable/a/deep"),
-		event("pass", "TestTable/a/deep"),
-		event("pass", "TestTable/a"),
-		event("pass", "TestTable"),
-		event("pass", ""),
-	)
-
-	cmd := reportCmd(file, "launch", false)
-	require.NoError(t, cmd.Set("legacy-test-items", "true"))
-	cfg := &clientConfig{URL: srv.URL, Project: "proj", ApiKey: "tok"}
-	_, _, err := reportLaunch(t.Context(), cfg, cmd)
-	require.NoError(t, err)
-
-	suite := rec.item(t, "example/pkg")
-	assert.Equal(t, "SUITE", suite.Body["type"])
-	for _, name := range []string{"TestTable", "TestTable/a", "TestTable/a/deep"} {
-		it := rec.item(t, name)
-		assert.Equal(t, suite.ID, it.ParentID, "%s is flat under the suite", name)
-		assert.Equal(t, "TEST", it.Body["type"], name)
-		assert.Equal(t, "example/pkg/"+name, it.Body["testCaseId"], "the identity is unchanged")
-	}
-}
-
 func TestReportLaunch_SkippedTest(t *testing.T) {
 	t.Parallel()
 

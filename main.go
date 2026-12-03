@@ -6,12 +6,11 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
-	"strings"
 	"syscall"
 
 	"github.com/urfave/cli/v3"
 
-	rp "github.com/reportportal/goRP/v5/internal/commands"
+	rp "github.com/reportportal/goRP/v6/internal/commands"
 )
 
 var (
@@ -40,21 +39,6 @@ func main() {
 				}),
 			))
 
-			// Deprecation warnings for the old --uuid flag and GORP_UUID env var.
-			if os.Getenv("GORP_UUID") != "" {
-				slog.Warn(
-					"GORP_UUID is deprecated and will be removed in a future release; use GORP_API_KEY instead",
-				)
-			}
-			for _, arg := range os.Args[1:] {
-				if arg == "--uuid" || strings.HasPrefix(arg, "--uuid=") {
-					slog.Warn(
-						"--uuid is deprecated and will be removed in a future release; use --api-key instead",
-					)
-					break
-				}
-			}
-
 			return ctx, nil
 		},
 		Flags: []cli.Flag{
@@ -65,9 +49,9 @@ func main() {
 			},
 			&cli.StringFlag{
 				Name:    "api-key",
-				Aliases: []string{"u", "uuid"},
+				Aliases: []string{"u"},
 				Usage:   "API Key (user token)",
-				Sources: cli.EnvVars("GORP_API_KEY", "GORP_UUID"),
+				Sources: cli.EnvVars("GORP_API_KEY"),
 			},
 			&cli.StringFlag{
 				Name:    "project",

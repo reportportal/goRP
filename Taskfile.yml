@@ -97,7 +97,7 @@ tasks:
         -v "{{.TASKFILE_DIR}}/{{.MODIFIED_SPEC_PATH}}:/local/openapi.json" {{.OPENAPI_GENERATOR_IMAGE}} generate
         -i /local/openapi.json -g go -o /generated --package-name openapi
         --additional-properties=withGoCodegenComment=true,enumClassPrefix=true,onlyGenerateClient=true,withGoMod=false,withCustomMiddlewareFunction=true,useOneOfDiscriminatorLookup=true
-        --git-repo-id goRP/v5/pkg/openapi --git-user-id reportportal
+        --git-repo-id goRP/v6/pkg/openapi --git-user-id reportportal
         --global-property modelDocs=false,apiDocs=false,apiTests=false
       - cp scripts/openapi-compat/compat.go.tmpl "{{.GENERATED_DIR}}/compat.go"
       # The generator does not format its output, the committed client is gofmt-formatted. golangci-lint formatters

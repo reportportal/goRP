@@ -44,6 +44,7 @@ Exit code `10` means the quality gate failed; see [Exit Codes](#exit-codes).
 6. [Environment Variables](#environment-variables)
 7. [Exit Codes](#exit-codes)
 8. [Compatibility](#compatibility)
+   - [Upgrading from v5](#upgrading-from-v5)
 9. [Development](#development)
 
 ---
@@ -53,7 +54,7 @@ Exit code `10` means the quality gate failed; see [Exit Codes](#exit-codes).
 ### go install
 
 ```sh
-go install github.com/reportportal/goRP/v5@latest
+go install github.com/reportportal/goRP/v6@latest
 ```
 
 > `go install` names the binary after the module (`goRP`), while this README and the release archives use `gorp`.
@@ -246,7 +247,6 @@ the reporter; to fully decouple them, write the stream to a file and report it a
 | `--rerun-of` | | `LAUNCH_RERUN_OF` | | UUID of the launch to rerun. Implies `--rerun`. |
 | `--reportEmptyPkg` | `--ep` | `REPORT_EMPTY_PKG` | `false` | Report packages with no test files |
 | `--skipped-issue` | | `SKIPPED_ISSUE` | `true` | Whether skipped tests are "To Investigate" (`true`, ReportPortal's default) or "No Defect" (`false`) |
-| `--legacy-test-items` | | `LEGACY_TEST_ITEMS` | `false` | Deprecated, removed in v6: report tests the old way, as `TEST` items with subtests flat under the package suite. ReportPortal shows no statistics for such launches |
 | `--print-launch-uuid` | | | `false` | Print `ReportPortal Launch UUID: <uuid>` and `ReportPortal Launch: <url>` to stdout after reporting |
 | `--quality-gate-check` | `--qgc` | `QUALITY_GATE_CHECK` | `false` | Poll for quality gate result after reporting; exits `10` on failure |
 | `--quality-gate-timeout` | `--qgt` | `QUALITY_GATE_TIMEOUT` | `1m` | Maximum time to wait for quality gate |
@@ -256,12 +256,6 @@ Each package is a `SUITE`. Each test is a `STEP`, and a subtest (`t.Run`) is a `
 so ReportPortal counts every test case once: a test with subtests is not counted itself. Tests skipped with
 `t.Skip` are reported as `SKIPPED`. The launch carries the system attributes `agent` (`gorp|<version>`), `os`, `go`
 and `skippedIssue`. With `--print-launch-uuid`, the launch link is printed too, as `ReportPortal Launch: <url>`.
-
-Earlier versions reported every test, subtests included, as a `TEST` item directly under the package suite, named by
-its full name (`TestTable/a`). ReportPortal counts no statistics for `TEST` items, so those launches showed none.
-`uniqueId`, `codeRef` and `testCaseId` keep the full test path, so test history continues across the change. Dashboards
-and filters that select items by type `TEST` or by a subtest's full name need updating. To keep the old shape for now,
-pass `--legacy-test-items` (deprecated, removed in v6).
 
 **Usage analytics.** Like the other ReportPortal clients, `report test2json` and `report start-launch` send one
 anonymous event to Google Analytics when they start a launch (client and agent names and versions, the Go version,
@@ -461,7 +455,7 @@ Exits with code `10` if the quality gate status is not `PASSED`. See [Exit Codes
     GORP_API_KEY: ${{ secrets.RP_API_KEY }}
     GORP_PROJECT: my_project
   run: |
-    go install github.com/reportportal/goRP/v5@latest
+    go install github.com/reportportal/goRP/v6@latest
     ln -s "$(go env GOPATH)/bin/goRP" "$(go env GOPATH)/bin/gorp"
     go test -json ./... | gorp report test2json \
       --host https://reportportal.example.com \
@@ -490,7 +484,7 @@ Exit code `10` from the last command signals a quality gate failure to your CI s
 Import `pkg/gorp` to report results programmatically from your own Go code.
 
 ```sh
-go get github.com/reportportal/goRP/v5
+go get github.com/reportportal/goRP/v6
 ```
 
 ### Reporting client
@@ -503,8 +497,8 @@ import (
     "net/url"
     "time"
 
-    "github.com/reportportal/goRP/v5/pkg/gorp"
-    "github.com/reportportal/goRP/v5/pkg/openapi"
+    "github.com/reportportal/goRP/v6/pkg/gorp"
+    "github.com/reportportal/goRP/v6/pkg/openapi"
 )
 
 func report(ctx context.Context) error {
@@ -616,7 +610,6 @@ all, err := client.GetAllLaunchesByFilterString(ctx, "my_project",
 | `REPORT_EMPTY_PKG` | `--reportEmptyPkg` | Report packages with no tests |
 | `AGENT_NO_ANALYTICS` | | Any value turns off the anonymous usage event sent on a launch start (see [report test2json](#report-test2json)) |
 | `SKIPPED_ISSUE` | `--skipped-issue` | Skipped tests are "To Investigate" (`true`) or "No Defect" (`false`) |
-| `LEGACY_TEST_ITEMS` | `--legacy-test-items` | Deprecated: report tests the old way (`TEST` items, subtests flat) |
 | `QUALITY_GATE_CHECK` | `--quality-gate-check` | Enable quality gate check after report |
 | `QUALITY_GATE_TIMEOUT` | `--quality-gate-timeout` | Quality gate poll timeout (e.g. `2m`) |
 | `QUALITY_GATE_CHECK_INTERVAL` | `--quality-gate-check-interval` | Quality gate poll interval (e.g. `5s`) |
@@ -645,6 +638,16 @@ all, err := client.GetAllLaunchesByFilterString(ctx, "my_project",
 ## Compatibility
 
 This version of the client targets ReportPortal **26.1+** (organizations API, TMS). For older ReportPortal versions use goRP **v5.2.x**.
+
+### Upgrading from v5
+
+- **Module path.** Import `github.com/reportportal/goRP/v6/...` instead of `.../goRP/v5/...`, and install the CLI with
+  `go install github.com/reportportal/goRP/v6@latest`. The v5 module stays available for existing users.
+- **`GORP_UUID` and `--uuid` are removed.** Use `GORP_API_KEY` / `--api-key` (or `-u`). In v5 they logged a deprecation warning.
+- **`--legacy-test-items` / `LEGACY_TEST_ITEMS` are removed.** `report test2json` reports every test as a `STEP` and
+  nests subtests under their parent test, so ReportPortal counts statistics for every test case. `uniqueId`,
+  `codeRef` and `testCaseId` keep the full test path, so history continues from v5 launches. Dashboards and filters
+  that select items by type `TEST` or by a subtest's full name need updating.
 
 ---
 

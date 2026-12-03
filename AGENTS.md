@@ -73,8 +73,7 @@ Settings are read from three sources (lowest → highest precedence):
 2. Environment variables (`GORP_API_KEY`, `GORP_PROJECT`, `GORP_HOST`, plus per-command vars like `LAUNCH_UUID`, `ITEM_UUID`)
 3. CLI flags (`--host`, `--api-key`, `--project`, plus per-command flags)
 
-`GORP_UUID` and `--uuid` are deprecated aliases for `GORP_API_KEY`/`--api-key`; a deprecation
-warning is logged when they're used (see `main.go`'s `Before` hook). `-u` is a regular short alias of `--api-key`.
+`-u` is the short alias of `--api-key`. The v5 aliases `GORP_UUID` and `--uuid` were removed in v6.
 
 Global flag `--log-level` (default `info`; source locations are logged only at `debug`) controls `slog` verbosity; it is *not* validated
 against a fixed enum — pass any value `slog.Level.UnmarshalText` accepts (`debug`, `info`, `warn`, `error`).
@@ -112,8 +111,8 @@ The suite skips itself when no credentials are configured.
 ## Code conventions
 
 - **Go version:** 1.27 (see `go.mod`; module requires `go 1.27.0`).
-- **Module path:** `github.com/reportportal/goRP/v5`.
-- **Imports:** three groups enforced by `gci` (`.golangci.yml`) — `standard`, `default` (third-party), `prefix(github.com/reportportal/goRP/v5)` (internal).
+- **Module path:** `github.com/reportportal/goRP/v6`.
+- **Imports:** three groups enforced by `gci` (`.golangci.yml`) — `standard`, `default` (third-party), `prefix(github.com/reportportal/goRP/v6)` (internal).
 - **Formatting:** `gofumpt` with `extra-rules: true`, max line length 140 (`lll` linter). Run `task fmt`, don't hand-format.
 - **Context:** every `ReportingClient` method takes `ctx context.Context` as the first argument and passes it to the underlying Resty request via `.SetContext(ctx)`.
 - **Errors:** use `fmt.Errorf("…: %w", err)` for wrapping. Do not swallow errors (except in `defer` close, where logging via `slog` is acceptable).

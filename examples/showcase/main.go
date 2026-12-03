@@ -20,8 +20,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/reportportal/goRP/v5/pkg/gorp"
-	"github.com/reportportal/goRP/v5/pkg/openapi"
+	"github.com/reportportal/goRP/v6/pkg/gorp"
+	"github.com/reportportal/goRP/v6/pkg/openapi"
 )
 
 const (

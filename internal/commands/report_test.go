@@ -338,7 +338,6 @@ func reportCmd(filePath, launchName string, reportEmpty bool) *cli.Command {
 		&cli.BoolFlag{Name: "reportEmptyPkg", Value: reportEmpty},
 		&cli.StringSliceFlag{Name: "attr"},
 		&cli.BoolFlag{Name: "skipped-issue", Value: true},
-		&cli.BoolFlag{Name: "legacy-test-items"},
 	}
 	return cmd
 }

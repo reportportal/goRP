@@ -40,7 +40,7 @@ const (
 	// analyticsClientName is the client_name of the events
 	analyticsClientName = "goRP"
 	// analyticsModulePath is the module whose version is the client_version of the events
-	analyticsModulePath = "github.com/reportportal/goRP/v5"
+	analyticsModulePath = "github.com/reportportal/goRP/v6"
 	// analyticsStartLaunchEvent is the name of the event sent on a launch start
 	analyticsStartLaunchEvent = "start_launch"
 	// clientIDProperty is the key of the client ID in ~/.rp/rp.properties, a file the ReportPortal

@@ -19,19 +19,19 @@ Connection settings come from three sources (highest precedence last):
 
 1. Config file `~/.gorp` (JSON: `host`, `project`, `api_key`) — created by `gorp init`; `--config <file>` / `GORP_CONFIG` selects another file instead (it must exist, no fallback)
 2. Environment variables: `GORP_API_KEY`, `GORP_PROJECT`, `GORP_HOST` (plus per-command env vars documented below)
-3. CLI flags: `--host`, `--api-key`/`-u` (alias `--uuid`, deprecated), `--project`/`-p`
+3. CLI flags: `--host`, `--api-key`/`-u`, `--project`/`-p`
 
 Global flags (set on the root `gorp` command, before the subcommand):
 
 | Flag | Alias | Env | Default | Description |
 |------|-------|-----|---------|-------------|
 | `--config` | | `GORP_CONFIG` | `~/.gorp` | Configuration file to use instead of `~/.gorp` |
-| `--api-key` | `-u`, `--uuid` (deprecated) | `GORP_API_KEY`, `GORP_UUID` (deprecated) | | API Key (user token) |
+| `--api-key` | `-u` | `GORP_API_KEY` | | API Key (user token) |
 | `--project` | `-p` | `GORP_PROJECT` | | ReportPortal project name |
 | `--host` | | `GORP_HOST` | | ReportPortal server URL |
 | `--log-level` | | | `info` | Logging level (`debug`, `info`, `warn`, `error`) |
 
-`--uuid`/`GORP_UUID` still work but log a deprecation warning — prefer `--api-key`/`GORP_API_KEY`.
+`--uuid`/`GORP_UUID` (deprecated in v5) are removed in v6: use `--api-key`/`GORP_API_KEY`.
 
 `start-launch` and `test2json` send one anonymous usage event to Google Analytics per launch start; set `AGENT_NO_ANALYTICS` (any value) to turn it off. The library's `ReportingClient` sends none; a Go program may call `gorp.SendLaunchStartEvent` itself.
 
@@ -261,7 +261,6 @@ go test -json ./... | gorp report test2json --quality-gate-check
 | `--rerun` | | `LAUNCH_RERUN` | `false` | Report into the latest launch with the same name (404 from the server if there is none) |
 | `--rerun-of` | | `LAUNCH_RERUN_OF` | | UUID of the launch to rerun; implies `--rerun`. The printed UUID is the one the server returns (the original launch's, RP 5.13.5+) |
 | `--skipped-issue` | | `SKIPPED_ISSUE` | `true` | Skipped tests are "To Investigate" (`true`) or "No Defect" (`false`) |
-| `--legacy-test-items` | | `LEGACY_TEST_ITEMS` | `false` | Deprecated: old shape (`TEST` items, subtests flat); ReportPortal shows no statistics for it |
 | `--print-launch-uuid` | | | `false` | Print the launch UUID and link after reporting completes |
 | `--quality-gate-check` | `-qgc` | `QUALITY_GATE_CHECK` | `false` | Poll the quality gate after reporting; exits **10** on non-`PASSED` status |
 | `--quality-gate-timeout` | `-qgt` | `QUALITY_GATE_TIMEOUT` | `1m` | Shared with `quality-gate check` |
@@ -353,7 +352,7 @@ command errors with "either IDs or filter must be provided".
 ## Using the Go library directly (`pkg/gorp`)
 
 For programmatic reporting (not shelling out to `gorp`), use `ReportingClient` from
-`github.com/reportportal/goRP/v5/pkg/gorp`:
+`github.com/reportportal/goRP/v6/pkg/gorp`:
 
 ```go
 ctx := context.Background()

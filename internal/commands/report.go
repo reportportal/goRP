@@ -13,7 +13,7 @@ import (
 
 	"github.com/urfave/cli/v3"
 
-	gorppkg "github.com/reportportal/goRP/v5/pkg/gorp"
+	gorppkg "github.com/reportportal/goRP/v6/pkg/gorp"
 )
 
 // agentName identifies gorp in the "agent" system attribute of the launches it reports.
@@ -93,13 +93,6 @@ var (
 				Value:   true,
 			},
 			&cli.BoolFlag{
-				Name: "legacy-test-items",
-				Usage: "Deprecated: report tests the old way (TEST items, subtests flat under the package suite). " +
-					"ReportPortal shows no statistics for such launches. Will be removed in v6",
-				Sources: cli.EnvVars("LEGACY_TEST_ITEMS"),
-				Value:   false,
-			},
-			&cli.BoolFlag{
 				Name:  "print-launch-uuid",
 				Usage: "Print launch UUID and link to console",
 				Value: false,
@@ -172,7 +165,6 @@ func reportLaunch(
 	rep := newReporter(ctx, input, rpClient, cmd.String("launchName"), reporterOptions{
 		reportEmpty:  cmd.Bool("reportEmptyPkg"),
 		skippedIssue: cmd.Bool("skipped-issue"),
-		legacyItems:  cmd.Bool("legacy-test-items"),
 		agentVersion: agentVersion(cmd),
 		attributes:   cmd.StringSlice("attr"),
 		description:  cmd.String("description"),

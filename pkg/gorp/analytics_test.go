@@ -281,7 +281,7 @@ func TestReadProperty(t *testing.T) {
 
 func TestClientVersion(t *testing.T) {
 	t.Parallel()
-	const module = "github.com/reportportal/goRP/v5"
+	const module = "github.com/reportportal/goRP/v6"
 	assert.Equal(t, "unknown", clientVersion(nil, false))
 	assert.Equal(t, "5.1.0", clientVersion(&debug.BuildInfo{
 		Main: debug.Module{Path: module, Version: "v5.1.0"},

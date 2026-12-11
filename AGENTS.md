@@ -17,7 +17,7 @@ A Go CLI tool (`gorp`) and library (`pkg/gorp`) for [ReportPortal](https://repor
 | `examples/showcase/` | Runnable `pkg/gorp` example: a rich launch (attribute contract, nesting, parameters, fixtures, retries, defect types, reruns) |
 | `scripts/` | OpenAPI spec preprocessing filter (`openapi-preprocess.jq`, run through the `jq` Docker image), generator ignore list (`openapi-generator-ignore`), short-name type aliases template (`openapi-compat/`) |
 | `Taskfile.yml` | Task runner for build, test, lint, fmt, OpenAPI codegen |
-| `.claude/skills/reportportal/` | Skill for CLI/library reporting workflows (`start-launch`, `test2json`, quality gates, etc.). `.cursor/skills/reportportal/SKILL.md` symlinks to it — same file, don't edit both |
+| `.claude/skills/gorp/` | Skill for CLI/library reporting workflows (`start-launch`, `test2json`, quality gates, etc.). `.cursor/skills/gorp/SKILL.md` symlinks to it — same file, don't edit both |
 
 ### `internal/commands/`
 
@@ -143,7 +143,7 @@ The suite skips itself when no credentials are configured.
 - Do not use `fmt.Println`/`fmt.Printf` for CLI command output — use `fmt.Fprintln(cmd.Writer, …)` / `fmt.Fprintf(cmd.Writer, …)` instead.
 - Do not change the quality-gate failure exit code (`10`) without checking CI usage first.
 - Do not hand-run `gofmt`/`goimports` as a substitute for `task fmt` — the project's `gci`/`gofumpt` settings (module path, local-prefixes, extra-rules) aren't applied by bare `gofmt`.
-- **Do not fork `CLAUDE.md`, `.cursor/rules/gorp.mdc`, or either `SKILL.md` into separate content** — they are symlinks/pointers to this file and to `.claude/skills/reportportal/SKILL.md` respectively. Edit the canonical file only.
+- **Do not fork `CLAUDE.md`, `.cursor/rules/gorp.mdc`, or either `SKILL.md` into separate content** — they are symlinks/pointers to this file and to `.claude/skills/gorp/SKILL.md` respectively. Edit the canonical file only.
 
 ## Verifying changes
 

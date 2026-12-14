@@ -310,6 +310,13 @@ go test -json ./... \
 Exits with exit code **10** if the quality gate status is not `PASSED` (this exit code is relied
 on by CI pipelines; don't rely on stdout parsing instead).
 
+`report test2json` exits with code **11** when the test run was interrupted: a test binary killed by a signal
+(`signal: interrupt` or `signal: terminated` in the stream), or an input that ends while tests are still running.
+That is when only the producer got the signal; when gorp itself gets it, the launch is finished `INTERRUPTED`
+and the exit code is 1. The tests that were
+running are finished `INTERRUPTED`, the launch is finished the normal way, and the quality gate is not checked.
+Tests stopped by `go test -timeout` are finished `INTERRUPTED` as well, but that exit code stays `0`.
+
 | Flag | Short | Env | Default | Description |
 |------|-------|-----|---------|-------------|
 | `--launch-uuid` | | `LAUNCH_UUID` | | Launch UUID to check (mutually exclusive with `--stdin`) |

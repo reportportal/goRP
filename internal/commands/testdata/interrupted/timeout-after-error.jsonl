@@ -1,0 +1,9 @@
+{"Time":"2026-12-14T14:58:10.063844-05:00","Action":"start","Package":"probe"}
+{"Time":"2026-12-14T14:58:10.20088-05:00","Action":"run","Package":"probe","Test":"TestErrThenHang"}
+{"Time":"2026-12-14T14:58:10.20093-05:00","Action":"output","Package":"probe","Test":"TestErrThenHang","Output":"=== RUN   TestErrThenHang\n","OutputType":"frame"}
+{"Time":"2026-12-14T14:58:10.200945-05:00","Action":"output","Package":"probe","Test":"TestErrThenHang","Output":"    q_test.go:3: assertion failed\n","OutputType":"error"}
+{"Time":"2026-12-14T14:58:11.203994-05:00","Action":"output","Package":"probe","Test":"TestErrThenHang","Output":"panic: test timed out after 1s\n"}
+{"Time":"2026-12-14T14:58:11.204033-05:00","Action":"output","Package":"probe","Test":"TestErrThenHang","Output":"\trunning tests:\n"}
+{"Time":"2026-12-14T14:58:11.204036-05:00","Action":"output","Package":"probe","Test":"TestErrThenHang","Output":"\t\tTestErrThenHang (1s)\n"}
+{"Time":"2026-12-14T14:58:11.204635-05:00","Action":"output","Package":"probe","Output":"FAIL\tprobe\t1.141s\n","OutputType":"frame"}
+{"Time":"2026-12-14T14:58:11.204641-05:00","Action":"fail","Package":"probe","Elapsed":1.141}

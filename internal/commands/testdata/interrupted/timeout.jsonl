@@ -1,0 +1,10 @@
+{"Time":"2026-12-14T14:53:50.712565-05:00","Action":"start","Package":"github.com/reportportal/goRP/v5/conformance"}
+{"Time":"2026-12-14T14:53:50.907497-05:00","Action":"run","Package":"github.com/reportportal/goRP/v5/conformance","Test":"TestTimeout"}
+{"Time":"2026-12-14T14:53:50.907628-05:00","Action":"output","Package":"github.com/reportportal/goRP/v5/conformance","Test":"TestTimeout","Output":"=== RUN   TestTimeout\n","OutputType":"frame"}
+{"Time":"2026-12-14T14:53:50.907681-05:00","Action":"output","Package":"github.com/reportportal/goRP/v5/conformance","Test":"TestTimeout","Output":"    showcase_test.go:45: showcase: waiting for the timeout\n"}
+{"Time":"2026-12-14T14:53:51.910875-05:00","Action":"output","Package":"github.com/reportportal/goRP/v5/conformance","Test":"TestTimeout","Output":"panic: test timed out after 1s\n"}
+{"Time":"2026-12-14T14:53:51.910965-05:00","Action":"output","Package":"github.com/reportportal/goRP/v5/conformance","Test":"TestTimeout","Output":"\trunning tests:\n"}
+{"Time":"2026-12-14T14:53:51.911007-05:00","Action":"output","Package":"github.com/reportportal/goRP/v5/conformance","Test":"TestTimeout","Output":"\t\tTestTimeout (1s)\n"}
+{"Time":"2026-12-14T14:53:51.911033-05:00","Action":"output","Package":"github.com/reportportal/goRP/v5/conformance","Test":"TestTimeout","Output":"\n"}
+{"Time":"2026-12-14T14:53:51.912584-05:00","Action":"output","Package":"github.com/reportportal/goRP/v5/conformance","Output":"FAIL\tgithub.com/reportportal/goRP/v5/conformance\t1.200s\n","OutputType":"frame"}
+{"Time":"2026-12-14T14:53:51.912638-05:00","Action":"fail","Package":"github.com/reportportal/goRP/v5/conformance","Elapsed":1.2}

@@ -1,0 +1,32 @@
+{"Time":"2026-12-14T15:35:07.438288-05:00","Action":"start","Package":"probe/s1"}
+{"Time":"2026-12-14T15:35:07.44051-05:00","Action":"start","Package":"probe/s2"}
+{"Time":"2026-12-14T15:35:07.440677-05:00","Action":"start","Package":"probe/a"}
+{"Time":"2026-12-14T15:35:07.5947-05:00","Action":"run","Package":"probe/a","Test":"TestOne"}
+{"Time":"2026-12-14T15:35:07.594789-05:00","Action":"output","Package":"probe/a","Test":"TestOne","Output":"=== RUN   TestOne\n","OutputType":"frame"}
+{"Time":"2026-12-14T15:35:07.598583-05:00","Action":"run","Package":"probe/s2","Test":"TestOk"}
+{"Time":"2026-12-14T15:35:07.598614-05:00","Action":"output","Package":"probe/s2","Test":"TestOk","Output":"=== RUN   TestOk\n","OutputType":"frame"}
+{"Time":"2026-12-14T15:35:07.598631-05:00","Action":"output","Package":"probe/s2","Test":"TestOk","Output":"--- PASS: TestOk (0.00s)\n","OutputType":"frame"}
+{"Time":"2026-12-14T15:35:07.598639-05:00","Action":"pass","Package":"probe/s2","Test":"TestOk","Elapsed":0}
+{"Time":"2026-12-14T15:35:07.598659-05:00","Action":"run","Package":"probe/s2","Test":"TestSig"}
+{"Time":"2026-12-14T15:35:07.598667-05:00","Action":"output","Package":"probe/s2","Test":"TestSig","Output":"=== RUN   TestSig\n","OutputType":"frame"}
+{"Time":"2026-12-14T15:35:07.598924-05:00","Action":"run","Package":"probe/s1","Test":"TestOk"}
+{"Time":"2026-12-14T15:35:07.598945-05:00","Action":"output","Package":"probe/s1","Test":"TestOk","Output":"=== RUN   TestOk\n","OutputType":"frame"}
+{"Time":"2026-12-14T15:35:07.598964-05:00","Action":"output","Package":"probe/s1","Test":"TestOk","Output":"--- PASS: TestOk (0.00s)\n","OutputType":"frame"}
+{"Time":"2026-12-14T15:35:07.598971-05:00","Action":"pass","Package":"probe/s1","Test":"TestOk","Elapsed":0}
+{"Time":"2026-12-14T15:35:07.598976-05:00","Action":"run","Package":"probe/s1","Test":"TestSig"}
+{"Time":"2026-12-14T15:35:07.598982-05:00","Action":"output","Package":"probe/s1","Test":"TestSig","Output":"=== RUN   TestSig\n","OutputType":"frame"}
+{"Time":"2026-12-14T15:35:07.895578-05:00","Action":"output","Package":"probe/a","Test":"TestOne","Output":"--- PASS: TestOne (0.30s)\n","OutputType":"frame"}
+{"Time":"2026-12-14T15:35:07.895687-05:00","Action":"pass","Package":"probe/a","Test":"TestOne","Elapsed":0.3}
+{"Time":"2026-12-14T15:35:07.89573-05:00","Action":"run","Package":"probe/a","Test":"TestHang"}
+{"Time":"2026-12-14T15:35:07.895744-05:00","Action":"output","Package":"probe/a","Test":"TestHang","Output":"=== RUN   TestHang\n","OutputType":"frame"}
+{"Time":"2026-12-14T15:35:07.895758-05:00","Action":"run","Package":"probe/a","Test":"TestHang/sub"}
+{"Time":"2026-12-14T15:35:07.89577-05:00","Action":"output","Package":"probe/a","Test":"TestHang/sub","Output":"=== RUN   TestHang/sub\n","OutputType":"frame"}
+{"Time":"2026-12-14T15:35:07.901231-05:00","Action":"output","Package":"probe/s2","Test":"TestSig","Output":"signal: terminated\n"}
+{"Time":"2026-12-14T15:35:07.901289-05:00","Action":"output","Package":"probe/s2","Output":"FAIL\tprobe/s2\t0.461s\n","OutputType":"frame"}
+{"Time":"2026-12-14T15:35:07.901287-05:00","Action":"output","Package":"probe/s1","Test":"TestSig","Output":"signal: terminated\n"}
+{"Time":"2026-12-14T15:35:07.901346-05:00","Action":"output","Package":"probe/s1","Output":"FAIL\tprobe/s1\t0.463s\n","OutputType":"frame"}
+{"Time":"2026-12-14T15:35:07.901368-05:00","Action":"fail","Package":"probe/s1","Elapsed":0.463}
+{"Time":"2026-12-14T15:35:07.901316-05:00","Action":"fail","Package":"probe/s2","Elapsed":0.461}
+{"Time":"2026-12-14T15:35:10.598685-05:00","Action":"output","Package":"probe/a","Test":"TestHang/sub","Output":"panic: test timed out after 3s\n"}
+{"Time":"2026-12-14T15:35:10.600571-05:00","Action":"output","Package":"probe/a","Output":"FAIL\tprobe/a\t3.160s\n","OutputType":"frame"}
+{"Time":"2026-12-14T15:35:10.600613-05:00","Action":"fail","Package":"probe/a","Elapsed":3.16}

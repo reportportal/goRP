@@ -1,0 +1,9 @@
+{"Time":"2026-12-14T15:35:10.852589-05:00","Action":"start","Package":"probe/s3"}
+{"Time":"2026-12-14T15:35:11.002919-05:00","Action":"run","Package":"probe/s3","Test":"TestOk"}
+{"Time":"2026-12-14T15:35:11.003064-05:00","Action":"output","Package":"probe/s3","Test":"TestOk","Output":"=== RUN   TestOk\n","OutputType":"frame"}
+{"Time":"2026-12-14T15:35:11.003132-05:00","Action":"output","Package":"probe/s3","Test":"TestOk","Output":"--- PASS: TestOk (0.00s)\n","OutputType":"frame"}
+{"Time":"2026-12-14T15:35:11.003142-05:00","Action":"pass","Package":"probe/s3","Test":"TestOk","Elapsed":0}
+{"Time":"2026-12-14T15:35:11.003154-05:00","Action":"output","Package":"probe/s3","Output":"PASS\n","OutputType":"frame"}
+{"Time":"2026-12-14T15:35:11.003698-05:00","Action":"output","Package":"probe/s3","Output":"signal: interrupt\n"}
+{"Time":"2026-12-14T15:35:11.003718-05:00","Action":"output","Package":"probe/s3","Output":"FAIL\tprobe/s3\t0.151s\n","OutputType":"frame"}
+{"Time":"2026-12-14T15:35:11.003729-05:00","Action":"fail","Package":"probe/s3","Elapsed":0.151}

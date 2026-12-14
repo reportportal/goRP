@@ -1,0 +1,29 @@
+{"Time":"2026-12-14T14:56:46.852875-05:00","Action":"start","Package":"example.com/pan"}
+{"Time":"2026-12-14T14:56:46.991877-05:00","Action":"run","Package":"example.com/pan","Test":"TestPassed"}
+{"Time":"2026-12-14T14:56:46.991947-05:00","Action":"output","Package":"example.com/pan","Test":"TestPassed","Output":"=== RUN   TestPassed\n","OutputType":"frame"}
+{"Time":"2026-12-14T14:56:46.991984-05:00","Action":"output","Package":"example.com/pan","Test":"TestPassed","Output":"    pan_test.go:5: hello\n"}
+{"Time":"2026-12-14T14:56:46.992003-05:00","Action":"output","Package":"example.com/pan","Test":"TestPassed","Output":"--- PASS: TestPassed (0.00s)\n","OutputType":"frame"}
+{"Time":"2026-12-14T14:56:46.992008-05:00","Action":"pass","Package":"example.com/pan","Test":"TestPassed","Elapsed":0}
+{"Time":"2026-12-14T14:56:46.992014-05:00","Action":"run","Package":"example.com/pan","Test":"TestPanics"}
+{"Time":"2026-12-14T14:56:46.992018-05:00","Action":"output","Package":"example.com/pan","Test":"TestPanics","Output":"=== RUN   TestPanics\n","OutputType":"frame"}
+{"Time":"2026-12-14T14:56:46.992021-05:00","Action":"output","Package":"example.com/pan","Test":"TestPanics","Output":"    pan_test.go:8: before\n"}
+{"Time":"2026-12-14T14:56:46.992025-05:00","Action":"output","Package":"example.com/pan","Test":"TestPanics","Output":"    pan_test.go:9: panic: not a real one\n"}
+{"Time":"2026-12-14T14:56:46.992028-05:00","Action":"output","Package":"example.com/pan","Test":"TestPanics","Output":"--- FAIL: TestPanics (0.00s)\n","OutputType":"frame"}
+{"Time":"2026-12-14T14:56:46.994501-05:00","Action":"output","Package":"example.com/pan","Test":"TestPanics","Output":"panic: assignment to entry in nil map [recovered, repanicked]\n"}
+{"Time":"2026-12-14T14:56:46.994523-05:00","Action":"output","Package":"example.com/pan","Test":"TestPanics","Output":"\n"}
+{"Time":"2026-12-14T14:56:46.994529-05:00","Action":"output","Package":"example.com/pan","Test":"TestPanics","Output":"goroutine 6 [running]:\n"}
+{"Time":"2026-12-14T14:56:46.994536-05:00","Action":"output","Package":"example.com/pan","Test":"TestPanics","Output":"testing.tRunner.func1.2({0x102a0e800, 0x102a48ee0})\n"}
+{"Time":"2026-12-14T14:56:46.994541-05:00","Action":"output","Package":"example.com/pan","Test":"TestPanics","Output":"\ttesting/testing.go:2125 +0x1a0\n"}
+{"Time":"2026-12-14T14:56:46.994545-05:00","Action":"output","Package":"example.com/pan","Test":"TestPanics","Output":"testing.tRunner.func1()\n"}
+{"Time":"2026-12-14T14:56:46.994549-05:00","Action":"output","Package":"example.com/pan","Test":"TestPanics","Output":"\ttesting/testing.go:2128 +0x2c8\n"}
+{"Time":"2026-12-14T14:56:46.994553-05:00","Action":"output","Package":"example.com/pan","Test":"TestPanics","Output":"panic({0x102a0e800?, 0x102a48ee0?})\n"}
+{"Time":"2026-12-14T14:56:46.994558-05:00","Action":"output","Package":"example.com/pan","Test":"TestPanics","Output":"\truntime/panic.go:859 +0x120\n"}
+{"Time":"2026-12-14T14:56:46.994562-05:00","Action":"output","Package":"example.com/pan","Test":"TestPanics","Output":"example.com/pan.TestPanics(0xd7e37ab6488)\n"}
+{"Time":"2026-12-14T14:56:46.994566-05:00","Action":"output","Package":"example.com/pan","Test":"TestPanics","Output":"\texample.com/pan/pan_test.go:11 +0x88\n"}
+{"Time":"2026-12-14T14:56:46.994571-05:00","Action":"output","Package":"example.com/pan","Test":"TestPanics","Output":"testing.tRunner(0xd7e37ab6488, 0x102a2b750)\n"}
+{"Time":"2026-12-14T14:56:46.994575-05:00","Action":"output","Package":"example.com/pan","Test":"TestPanics","Output":"\ttesting/testing.go:2195 +0xc4\n"}
+{"Time":"2026-12-14T14:56:46.994585-05:00","Action":"output","Package":"example.com/pan","Test":"TestPanics","Output":"created by testing.(*T).Run in goroutine 1\n"}
+{"Time":"2026-12-14T14:56:46.99459-05:00","Action":"output","Package":"example.com/pan","Test":"TestPanics","Output":"\ttesting/testing.go:2260 +0x3b8\n"}
+{"Time":"2026-12-14T14:56:46.99491-05:00","Action":"fail","Package":"example.com/pan","Test":"TestPanics","Elapsed":0}
+{"Time":"2026-12-14T14:56:46.994917-05:00","Action":"output","Package":"example.com/pan","Output":"FAIL\texample.com/pan\t0.142s\n","OutputType":"frame"}
+{"Time":"2026-12-14T14:56:46.994938-05:00","Action":"fail","Package":"example.com/pan","Elapsed":0.142}

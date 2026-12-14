@@ -100,6 +100,8 @@ type reporter struct {
 	agentVersion string
 	// analyticsDone is closed when the usage event of the launch start was sent; nil if none was started
 	analyticsDone chan struct{}
+	// panic holds output that starts like a panic until it is known to be a crash (see reporter_panic.go)
+	panic *panicBlock
 }
 
 // reporterOptions are the optional settings of the test2json reporter.
@@ -161,6 +163,10 @@ func newReporter(
 }
 
 func (r *reporter) reportEvent(ev *testEvent) error {
+	if ev.Action != testActionOutput {
+		// a panic's output ends with the test's (or the package's) result
+		r.closePanic()
+	}
 	var err error
 	switch ev.Action {
 	case testActionStart:
@@ -217,6 +223,7 @@ func (r *reporter) receive() error {
 	}
 
 	// make sure we flush all logs that are left
+	r.closePanic()
 	r.flushLogs(true)
 	// wait for all log batch goroutines and surface any failures
 	if err := r.errGroup.Wait(); err != nil {
@@ -246,6 +253,7 @@ func (r *reporter) interrupt(endTime time.Time) {
 	// the original context may be the reason we are here
 	ctx := context.WithoutCancel(r.ctx)
 
+	r.closePanic()
 	r.flushLogs(true)
 	if err := r.errGroup.Wait(); err != nil {
 		slog.Warn("unable to report remaining logs", "error", err)
@@ -411,6 +419,14 @@ func (r *reporter) log(ev *testEvent) {
 	if ev.Output == "" {
 		return
 	}
+	if r.holdPanic(ev) {
+		return
+	}
+	r.logOutput(ev)
+}
+
+// logOutput queues ev as a log, or merges it into the previous one when it continues it.
+func (r *reporter) logOutput(ev *testEvent) {
 	if shouldMergeOutput(ev) && len(r.logs) > 0 {
 		lastLog := r.logs[len(r.logs)-1]
 		lastLog.Message = openapi.PtrString(lastLog.GetMessage() + "\n" + ev.Output)

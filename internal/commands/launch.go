@@ -110,7 +110,7 @@ func mergeLaunches(ctx context.Context, cmd *cli.Command) error {
 		return err
 	}
 	rq := openapi.MergeLaunchesRQ{
-		Name:      cmd.String("name"),
+		Name:      cutLaunchName(cmd.String("name")),
 		MergeType: cmd.String("type"),
 		Launches:  ids,
 	}

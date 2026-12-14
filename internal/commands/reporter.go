@@ -124,13 +124,17 @@ func newReporter(
 	launchName string,
 	opts reporterOptions,
 ) *reporter {
-	attributes := parseAttributes(opts.attributes)
-	attributes = append(attributes, gorppkg.SystemAttributes(agentName, opts.agentVersion)...)
-	attributes = append(attributes, gorppkg.SkippedIssueAttribute(opts.skippedIssue))
+	attributes := limitAttributes(
+		parseAttributes(opts.attributes),
+		append(
+			gorppkg.SystemAttributes(agentName, opts.agentVersion),
+			gorppkg.SkippedIssueAttribute(opts.skippedIssue),
+		),
+	)
 	r := &reporter{
 		ctx:              ctx,
 		input:            input,
-		launchName:       launchName,
+		launchName:       cutLaunchName(launchName),
 		launchAttributes: attributes,
 		client:           client,
 		tests:            map[string]string{},
@@ -265,7 +269,7 @@ func (r *reporter) interrupt(endTime time.Time) {
 
 func (r *reporter) startSuite(ev *testEvent) (string, error) {
 	rs, err := r.client.StartTest(r.ctx, &openapi.StartTestItemRQ{
-		Name:       ev.Package,
+		Name:       cutItemName(ev.Package),
 		StartTime:  ev.Time,
 		LaunchUuid: r.launchUUID,
 		HasStats:   openapi.PtrBool(true),
@@ -312,13 +316,15 @@ func (r *reporter) startTest(ev *testEvent) error {
 		parentID = suiteID
 	}
 	rs, err := r.client.StartChildTest(r.ctx, parentID, &openapi.StartTestItemRQ{
-		Name:       name,
+		Name:       cutItemName(name),
 		StartTime:  ev.Time,
 		LaunchUuid: r.launchUUID,
 		HasStats:   openapi.PtrBool(true),
-		UniqueId:   openapi.PtrString(testID),
+		// the IDs are bounded with a hash, not cut: tests with a long common beginning stay apart.
+		// The server has no limit for codeRef.
+		UniqueId:   openapi.PtrString(gorppkg.BoundedID(testID, gorppkg.MaxUniqueIDLength)),
 		CodeRef:    openapi.PtrString(testID),
-		TestCaseId: openapi.PtrString(testID),
+		TestCaseId: openapi.PtrString(gorppkg.BoundedID(testID, gorppkg.MaxTestCaseIDLength)),
 		Type:       string(itemType),
 		Retry:      openapi.PtrBool(false),
 	})

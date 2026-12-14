@@ -24,7 +24,10 @@ import (
 //   - subtest.jsonl: TestParent/ok passes, TestParent/boom logs "before" and panics. test2json attributes
 //     the panic to TestParent, after the subtest's "fail";
 //   - timeout.jsonl: TestSlow sleeps past `-timeout 1s`; the timeout panic dumps several goroutines and
-//     the test gets no "fail" event.
+//     the test gets no "fail" event;
+//   - fatal.jsonl: TestFatal writes a map from several goroutines: "fatal error: concurrent map writes";
+//   - not_a_panic.jsonl: TestFake passes after printing "panic: just text" and more lines with fmt;
+//   - testmain.jsonl: TestMain panics before any test runs.
 
 // logServer is a ReportPortal fake that gives every started item its own ID and records the saved logs.
 type logServer struct {
@@ -212,6 +215,97 @@ func TestReportLaunch_TimeoutPanicIsOneErrorLog(t *testing.T) {
 	assert.Equal(t, 2, len(logs)-len(errs), "only the RUN frame and the t.Log line stay INFO")
 }
 
+func TestReportLaunch_FatalErrorIsOneErrorLog(t *testing.T) {
+	t.Parallel()
+	rec := reportFixture(t, "fatal.jsonl")
+
+	logs := rec.logsOf(t, "TestFatal")
+	errs := errorLogs(logs)
+	require.Len(t, errs, 1)
+	msg := errs[0].GetMessage()
+	assert.True(t, strings.HasPrefix(msg, "fatal error: concurrent map writes\n\ngoroutine "), msg)
+	assert.True(t, strings.HasSuffix(msg, "\texample.com/fatal/x_test.go:9 +0x58\n"), msg)
+	assert.Len(t, logs, 3, "the RUN frame, the t.Log line and the fatal error")
+}
+
+func TestReportLaunch_PanicTextWithoutTraceStaysInfo(t *testing.T) {
+	t.Parallel()
+	rec := reportFixture(t, "not_a_panic.jsonl")
+
+	logs := rec.logsOf(t, "TestFake")
+	assert.Empty(t, errorLogs(logs))
+	var messages []string
+	for _, l := range logs {
+		messages = append(messages, l.GetMessage())
+	}
+	assert.Equal(t, []string{
+		"=== RUN   TestFake\n",
+		"panic: just text\n",
+		"line 2\n",
+		"    x_test.go:12: tlog after\n",
+		"stderr line\n",
+		"--- PASS: TestFake (0.00s)\n",
+	}, messages, "the held lines are sent one by one, in order")
+	assert.NotEqual(t, logs[1].Time, logs[2].Time, "each held line keeps its own time")
+	assert.Empty(t, errorLogs(rec.logsOf(t, "TestNext")))
+}
+
+// A panic in TestMain before any test ran has no test and no suite yet: the log goes to the launch.
+func TestReportLaunch_TestMainPanicIsLoggedOnTheLaunch(t *testing.T) {
+	t.Parallel()
+	rec := reportFixture(t, "testmain.jsonl")
+
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	errs := errorLogs(rec.logs)
+	require.Len(t, errs, 1)
+	assert.True(
+		t,
+		strings.HasPrefix(errs[0].GetMessage(), "panic: main boom\n\ngoroutine 1 [running]:\n"),
+	)
+	assert.Empty(t, errs[0].GetItemUuid())
+	assert.Equal(t, "launch-1", errs[0].LaunchUuid)
+}
+
+// The panic is the 10th log of the test, where a batch of 10 logs is sent: it must still hold all the trace.
+func TestReportLaunch_PanicAtBatchBoundary(t *testing.T) {
+	t.Parallel()
+	ev := func(action, output string) string {
+		return fmt.Sprintf(
+			`{"Time":"2025-01-01T00:00:00Z","Action":%q,"Package":"p","Test":"TestA","Output":%q}`,
+			action, output,
+		)
+	}
+	lines := []string{ev("run", "")}
+	for i := 1; i < logsBatchSize; i++ {
+		lines = append(lines, ev("output", fmt.Sprintf("line %d\n", i)))
+	}
+	lines = append(lines,
+		ev("output", "panic: boom\n"), ev("output", "\n"), ev("output", "goroutine 1 [running]:\n"),
+		ev("output", "p.TestA()\n"), ev("output", "\tp/x_test.go:3 +0x1\n"), ev("fail", ""),
+		`{"Time":"2025-01-01T00:00:00Z","Action":"fail","Package":"p"}`)
+
+	project := "testproj"
+	rec, srv := newLogServer(t, project)
+	cfg := &clientConfig{URL: srv.URL, Project: project, ApiKey: "tok"}
+	_, _, err := reportLaunch(
+		context.Background(),
+		cfg,
+		reportCmd(writeEvents(t, lines), "launch", false),
+	)
+	require.NoError(t, err)
+
+	logs := rec.logsOf(t, "TestA")
+	require.Len(t, logs, logsBatchSize)
+	errs := errorLogs(logs)
+	require.Len(t, errs, 1)
+	assert.Equal(
+		t,
+		"panic: boom\n\ngoroutine 1 [running]:\np.TestA()\n\tp/x_test.go:3 +0x1\n",
+		errs[0].GetMessage(),
+	)
+}
+
 func TestReporterLog_PanicBlock(t *testing.T) {
 	t.Parallel()
 
@@ -236,23 +330,35 @@ func TestReporterLog_PanicBlock(t *testing.T) {
 		t.Parallel()
 		rep := newTestReporter()
 		rep.log(outputEvent("panic: boom\n", ""))
+		rep.log(outputEvent("goroutine 1 [running]:\n", ""))
 		rep.log(outputEvent("FAIL\tpkg\t0.1s\n", testOutputTypeFrame))
 
 		require.Len(t, rep.logs, 2)
-		assert.Equal(t, "panic: boom\n", rep.logs[0].GetMessage())
+		assert.Equal(t, "panic: boom\ngoroutine 1 [running]:\n", rep.logs[0].GetMessage())
 		assert.Equal(t, gorppkg.LogLevelInfo, rep.logs[1].GetLevel())
 	})
 
-	t.Run("never extends a log that was already sent", func(t *testing.T) {
+	t.Run("held until closed", func(t *testing.T) {
 		t.Parallel()
 		rep := newTestReporter()
 		rep.log(outputEvent("panic: boom\n", ""))
-		rep.logs = []*openapi.SaveLogRQ{} // as after a flush
 		rep.log(outputEvent("goroutine 1 [running]:\n", ""))
-
+		require.Empty(t, rep.logs)
+		rep.closePanic()
 		require.Len(t, rep.logs, 1)
-		assert.Equal(t, "goroutine 1 [running]:\n", rep.logs[0].GetMessage())
-		assert.Equal(t, gorppkg.LogLevelInfo, rep.logs[0].GetLevel())
+		assert.Equal(t, gorppkg.LogLevelError, rep.logs[0].GetLevel())
+	})
+
+	t.Run("without a trace the lines are logged as usual", func(t *testing.T) {
+		t.Parallel()
+		rep := newTestReporter()
+		rep.log(outputEvent("panic: just text\n", ""))
+		rep.log(outputEvent("\tindented\n", ""))
+		rep.closePanic()
+
+		// exactly what the pre-existing tab merge does with the two lines
+		require.Len(t, rep.logs, 1)
+		assert.Equal(t, "panic: just text\n\n\tindented\n", rep.logs[0].GetMessage())
 	})
 
 	t.Run("t.Log mentioning panic stays INFO", func(t *testing.T) {
@@ -265,4 +371,45 @@ func TestReporterLog_PanicBlock(t *testing.T) {
 		assert.Equal(t, gorppkg.LogLevelInfo, rep.logs[0].GetLevel())
 		assert.Equal(t, gorppkg.LogLevelInfo, rep.logs[1].GetLevel())
 	})
+
+	t.Run("a huge trace is cut with a marker", func(t *testing.T) {
+		t.Parallel()
+		rep := newTestReporter()
+		rep.log(outputEvent("panic: boom\n", ""))
+		rep.log(outputEvent("goroutine 1 [running]:\n", ""))
+		frame := strings.Repeat("x", 1023) + "\n"
+		n := maxPanicLogSize/len(frame) + 10
+		for range n {
+			rep.log(outputEvent(frame, ""))
+		}
+		rep.closePanic()
+
+		require.Len(t, rep.logs, 1)
+		msg := rep.logs[0].GetMessage()
+		assert.LessOrEqual(t, len(msg), maxPanicLogSize+100)
+		assert.True(t, strings.HasPrefix(msg, "panic: boom\ngoroutine 1 [running]:\n"))
+		assert.Regexp(t, `\n\.\.\. \[\d+ bytes of the output omitted\]\n$`, msg)
+	})
+
+	t.Run("a long text without a trace is released as INFO", func(t *testing.T) {
+		t.Parallel()
+		rep := newTestReporter()
+		rep.logsBatchSize = 1 << 30
+		rep.log(outputEvent("panic: just text\n", ""))
+		line := strings.Repeat("y", 1023) + "\n"
+		for range maxPanicLogSize/len(line) + 1 {
+			rep.log(outputEvent(line, ""))
+		}
+		assert.Nil(t, rep.panic, "the block is closed once it is too big to be a crash header")
+		assert.NotEmpty(t, rep.logs)
+		assert.Empty(t, errorLogs(derefLogs(rep.logs)))
+	})
+}
+
+func derefLogs(logs []*openapi.SaveLogRQ) []openapi.SaveLogRQ {
+	out := make([]openapi.SaveLogRQ, 0, len(logs))
+	for _, l := range logs {
+		out = append(out, *l)
+	}
+	return out
 }

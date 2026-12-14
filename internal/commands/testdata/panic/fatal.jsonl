@@ -1,0 +1,15 @@
+{"Time":"2026-12-14T15:30:55.931683-05:00","Action":"start","Package":"example.com/fatal"}
+{"Time":"2026-12-14T15:30:56.08133-05:00","Action":"run","Package":"example.com/fatal","Test":"TestFatal"}
+{"Time":"2026-12-14T15:30:56.081483-05:00","Action":"output","Package":"example.com/fatal","Test":"TestFatal","Output":"=== RUN   TestFatal\n","OutputType":"frame"}
+{"Time":"2026-12-14T15:30:56.081718-05:00","Action":"output","Package":"example.com/fatal","Test":"TestFatal","Output":"    x_test.go:6: before\n"}
+{"Time":"2026-12-14T15:30:56.08173-05:00","Action":"output","Package":"example.com/fatal","Test":"TestFatal","Output":"fatal error: concurrent map writes\n"}
+{"Time":"2026-12-14T15:30:56.085132-05:00","Action":"output","Package":"example.com/fatal","Test":"TestFatal","Output":"\n"}
+{"Time":"2026-12-14T15:30:56.085155-05:00","Action":"output","Package":"example.com/fatal","Test":"TestFatal","Output":"goroutine 7 [running]:\n"}
+{"Time":"2026-12-14T15:30:56.085165-05:00","Action":"output","Package":"example.com/fatal","Test":"TestFatal","Output":"internal/runtime/maps.fatal({0x102e95d1c?, 0x0?})\n"}
+{"Time":"2026-12-14T15:30:56.085186-05:00","Action":"output","Package":"example.com/fatal","Test":"TestFatal","Output":"\truntime/panic.go:1197 +0x20\n"}
+{"Time":"2026-12-14T15:30:56.085194-05:00","Action":"output","Package":"example.com/fatal","Test":"TestFatal","Output":"example.com/fatal.TestFatal.func1()\n"}
+{"Time":"2026-12-14T15:30:56.085201-05:00","Action":"output","Package":"example.com/fatal","Test":"TestFatal","Output":"\texample.com/fatal/x_test.go:11 +0x38\n"}
+{"Time":"2026-12-14T15:30:56.085208-05:00","Action":"output","Package":"example.com/fatal","Test":"TestFatal","Output":"created by example.com/fatal.TestFatal in goroutine 5\n"}
+{"Time":"2026-12-14T15:30:56.08522-05:00","Action":"output","Package":"example.com/fatal","Test":"TestFatal","Output":"\texample.com/fatal/x_test.go:9 +0x58\n"}
+{"Time":"2026-12-14T15:30:56.085796-05:00","Action":"output","Package":"example.com/fatal","Output":"FAIL\texample.com/fatal\t0.154s\n","OutputType":"frame"}
+{"Time":"2026-12-14T15:30:56.085812-05:00","Action":"fail","Package":"example.com/fatal","Elapsed":0.154}

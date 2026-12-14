@@ -196,16 +196,83 @@ func TestReportLaunch_NoEmptyLogBatch(t *testing.T) {
 	assert.Zero(t, srv.logCalls, "no logs were produced, so no log request must be sent")
 }
 
-func TestReportLaunch_LaunchStatusFollowsResults(t *testing.T) {
+// TestReportLaunch_StatusesLeftToServer checks that the launch and the package suites are finished
+// without a status, so that ReportPortal computes it from the tests (a skipped test makes them
+// FAILED), while tests keep theirs and a package that failed on its own (a build failure, TestMain)
+// sends FAILED, which its tests don't show.
+func TestReportLaunch_StatusesLeftToServer(t *testing.T) {
 	t.Parallel()
 
+	const (
+		noStatus  = ""
+		suiteItem = "/item/suite-1 "
+		testItem  = "/item/test-1 "
+	)
 	tests := []struct {
-		name       string
-		action     string
-		wantStatus string
+		name        string
+		reportEmpty bool
+		events      []string
+		wantTest    string // status of the test's finish; empty when no test is reported
+		wantSuite   string // status of the suite's finish; noStatus when it must be left out
 	}{
-		{name: "all passed", action: "pass", wantStatus: `"status":"PASSED"`},
-		{name: "test failed", action: "fail", wantStatus: `"status":"FAILED"`},
+		{
+			name: "all passed",
+			events: []string{
+				`{"time":"2025-01-01T00:00:00Z","action":"run","package":"p","test":"TestA"}`,
+				`{"time":"2025-01-01T00:00:01Z","action":"pass","package":"p","test":"TestA"}`,
+				`{"time":"2025-01-01T00:00:02Z","action":"pass","package":"p"}`,
+			},
+			wantTest:  "PASSED",
+			wantSuite: noStatus,
+		},
+		{
+			name: "test failed",
+			events: []string{
+				`{"time":"2025-01-01T00:00:00Z","action":"run","package":"p","test":"TestA"}`,
+				`{"time":"2025-01-01T00:00:01Z","action":"fail","package":"p","test":"TestA"}`,
+				`{"time":"2025-01-01T00:00:02Z","action":"fail","package":"p"}`,
+			},
+			wantTest:  "FAILED",
+			wantSuite: noStatus,
+		},
+		{
+			name: "test skipped",
+			events: []string{
+				`{"time":"2025-01-01T00:00:00Z","action":"run","package":"p","test":"TestA"}`,
+				`{"time":"2025-01-01T00:00:01Z","action":"skip","package":"p","test":"TestA"}`,
+				`{"time":"2025-01-01T00:00:02Z","action":"pass","package":"p"}`,
+			},
+			wantTest:  "SKIPPED",
+			wantSuite: noStatus,
+		},
+		{
+			name: "package failed with passing tests",
+			events: []string{
+				`{"time":"2025-01-01T00:00:00Z","action":"run","package":"p","test":"TestA"}`,
+				`{"time":"2025-01-01T00:00:01Z","action":"pass","package":"p","test":"TestA"}`,
+				`{"time":"2025-01-01T00:00:02Z","action":"fail","package":"p"}`,
+			},
+			wantTest:  "PASSED",
+			wantSuite: "FAILED",
+		},
+		{
+			name: "build failure",
+			events: []string{
+				`{"ImportPath":"p [p.test]","Action":"build-fail"}`,
+				`{"Time":"2025-01-01T00:00:00Z","Action":"start","Package":"p"}`,
+				`{"Time":"2025-01-01T00:00:01Z","Action":"fail","Package":"p","FailedBuild":"p [p.test]"}`,
+			},
+			wantSuite: "FAILED",
+		},
+		{
+			name:        "build failure, empty packages reported",
+			reportEmpty: true,
+			events: []string{
+				`{"Time":"2025-01-01T00:00:00Z","Action":"start","Package":"p"}`,
+				`{"Time":"2025-01-01T00:00:01Z","Action":"fail","Package":"p","FailedBuild":"p [p.test]"}`,
+			},
+			wantSuite: "FAILED",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -213,20 +280,48 @@ func TestReportLaunch_LaunchStatusFollowsResults(t *testing.T) {
 
 			project := "testproj"
 			srv := newRecordingServer(t, project, false)
-			file := writeEvents(t, []string{
-				`{"time":"2025-01-01T00:00:00Z","action":"run","package":"p","test":"TestA"}`,
-				`{"time":"2025-01-01T00:00:01Z","action":"` + tt.action + `","package":"p","test":"TestA"}`,
-				`{"time":"2025-01-01T00:00:02Z","action":"` + tt.action + `","package":"p"}`,
-			})
+			file := writeEvents(t, tt.events)
 
 			cfg := &clientConfig{URL: srv.URL, Project: project, ApiKey: "tok"}
-			_, _, err := reportLaunch(t.Context(), cfg, reportCmd(file, "launch", false))
+			_, _, err := reportLaunch(t.Context(), cfg, reportCmd(file, "launch", tt.reportEmpty))
 
 			require.NoError(t, err)
 			srv.mu.Lock()
 			defer srv.mu.Unlock()
 			require.Len(t, srv.launchFinish, 1)
-			assert.Contains(t, srv.launchFinish[0], tt.wantStatus)
+			assert.NotContains(
+				t,
+				srv.launchFinish[0],
+				`"status"`,
+				"the launch status is computed by the server",
+			)
+
+			var suiteFinishes, testFinishes []string
+			for _, f := range srv.itemFinishes {
+				switch {
+				case strings.Contains(f, suiteItem):
+					suiteFinishes = append(suiteFinishes, f)
+				case strings.Contains(f, testItem):
+					testFinishes = append(testFinishes, f)
+				}
+			}
+			require.Len(t, suiteFinishes, 1)
+			if tt.wantSuite == noStatus {
+				assert.NotContains(
+					t,
+					suiteFinishes[0],
+					`"status"`,
+					"the suite status is computed by the server",
+				)
+			} else {
+				assert.Contains(t, suiteFinishes[0], `"status":"`+tt.wantSuite+`"`)
+			}
+			if tt.wantTest == "" {
+				assert.Empty(t, testFinishes)
+			} else {
+				require.Len(t, testFinishes, 1)
+				assert.Contains(t, testFinishes[0], `"status":"`+tt.wantTest+`"`)
+			}
 		})
 	}
 }
@@ -266,9 +361,13 @@ func TestReporterLog_ItemUUID(t *testing.T) {
 	rep.log(&testEvent{Action: testActionOutput, Package: "p", Output: "package level\n"})
 	rep.log(&testEvent{Action: testActionOutput, Package: "other", Output: "no suite\n"})
 
-	require.Len(t, rep.logs, 3)
+	require.Len(t, rep.logs, 2)
 	assert.Equal(t, "test-1", rep.logs[0].GetItemUuid())
 	assert.Equal(t, "suite-1", rep.logs[1].GetItemUuid())
+	// output of a package without a suite waits for one, and goes to the launch when there is none
+	require.Len(t, rep.pendingLogs["other"], 1)
+	rep.sendPendingLogs("other", "")
+	require.Len(t, rep.logs, 3)
 	assert.Nil(t, rep.logs[2].ItemUuid, "log without an item must not carry an empty item uuid")
 }
 

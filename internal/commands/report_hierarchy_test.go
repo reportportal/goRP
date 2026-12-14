@@ -3,6 +3,7 @@ package commands
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -29,6 +30,8 @@ type hierarchyServer struct {
 	items       []recordedItem
 	finishes    map[string]map[string]any // item ID -> finish body
 	launchStart map[string]any
+	launchEnd   map[string]any // body of the launch finish
+	logs        []string       // raw bodies of the log requests
 }
 
 func newHierarchyServer(t *testing.T, project string) (*hierarchyServer, *httptest.Server) {
@@ -53,7 +56,11 @@ func newHierarchyServer(t *testing.T, project string) (*hierarchyServer, *httpte
 	})
 	mux.HandleFunc(
 		"PUT /api/v2/"+project+"/launch/launch-1/finish",
-		func(w http.ResponseWriter, _ *http.Request) {
+		func(w http.ResponseWriter, r *http.Request) {
+			body := decode(r)
+			rec.mu.Lock()
+			rec.launchEnd = body
+			rec.mu.Unlock()
 			reply(
 				w,
 				map[string]string{"id": "launch-1", "link": "http://rp.example/ui/#launches/all/1"},
@@ -82,7 +89,12 @@ func newHierarchyServer(t *testing.T, project string) (*hierarchyServer, *httpte
 			reply(w, map[string]string{"message": "finished"})
 		},
 	)
-	mux.HandleFunc("POST /api/v2/"+project+"/log", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("POST /api/v2/"+project+"/log", func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(r.Body)
+		require.NoError(t, err)
+		rec.mu.Lock()
+		rec.logs = append(rec.logs, string(raw))
+		rec.mu.Unlock()
 		reply(w, map[string]any{"responses": []map[string]string{{"id": "log-1"}}})
 	})
 

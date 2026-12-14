@@ -179,18 +179,17 @@ gorp report finish-test \
 
 ## 6. finish-launch
 
-Close the launch with a final status. Prints the launch UUID, then the link to the launch in the UI on the next line.
+Close the launch. Without `--status` ReportPortal computes the status from the items (`FAILED` if any is not `PASSED`, `INFO` or `WARN`), which is the recommended default. Prints the launch UUID, then the link to the launch in the UI on the next line.
 
 ```sh
 gorp report finish-launch \
-  --launch-uuid "$LAUNCH_UUID" \
-  --status PASSED
+  --launch-uuid "$LAUNCH_UUID"
 ```
 
 | Flag | Short | Env | Default | Description |
 |------|-------|-----|---------|-------------|
 | `--launch-uuid` | | `LAUNCH_UUID` | | **Required.** Launch UUID |
-| `--status` | | | | Optional. `PASSED`, `FAILED`, `STOPPED`, etc. |
+| `--status` | | | | Optional. `PASSED`, `FAILED`, `STOPPED`, etc.; overrides the computed status |
 | `--description` | | | | Appended to the description given at start |
 | `--attr` | `-a` | | | Attribute (repeatable), added to the ones given at start |
 
@@ -221,14 +220,14 @@ gorp report log --launch-uuid "$LAUNCH_UUID" --item-uuid "$TEST_UUID" \
 gorp report log --launch-uuid "$LAUNCH_UUID" --item-uuid "$TEST_UUID" \
   --message "Screenshot" --level ERROR --file fail.png
 
-# 5. Finish test + suite
+# 5. Finish test + suite (no --status for the suite: ReportPortal computes it from its children)
 gorp report finish-test \
   --launch-uuid "$LAUNCH_UUID" --item-uuid "$TEST_UUID" --status PASSED
 gorp report finish-test \
-  --launch-uuid "$LAUNCH_UUID" --item-uuid "$SUITE_UUID" --status PASSED
+  --launch-uuid "$LAUNCH_UUID" --item-uuid "$SUITE_UUID"
 
-# 6. Finish launch
-gorp report finish-launch --launch-uuid "$LAUNCH_UUID" --status PASSED
+# 6. Finish launch (no --status: computed from the items, FAILED if any is not PASSED, INFO or WARN)
+gorp report finish-launch --launch-uuid "$LAUNCH_UUID"
 ```
 
 ---
@@ -258,6 +257,7 @@ go test -json ./... | gorp report test2json --quality-gate-check
 | `--attr` | `-a` | | | Launch attribute `key:value` or `value` (repeatable) |
 | `--description` | | `LAUNCH_DESCRIPTION` | | Launch description |
 | `--mode` | | `LAUNCH_MODE` | `DEFAULT` | `DEFAULT` or `DEBUG` (case-insensitive); other values are rejected before anything is sent |
+| `--launch-status` | | `LAUNCH_STATUS` | | Force the launch status (`PASSED`, `FAILED`, `STOPPED`, `SKIPPED`, `INTERRUPTED`, `CANCELLED`, `INFO`, `WARN`; case-insensitive) instead of the computed one; other values are rejected before anything is sent. Suites still get none; an interrupt still sends `INTERRUPTED` |
 | `--rerun` | | `LAUNCH_RERUN` | `false` | Report into the latest launch with the same name (404 from the server if there is none) |
 | `--rerun-of` | | `LAUNCH_RERUN_OF` | | UUID of the launch to rerun; implies `--rerun`. The printed UUID is the one the server returns (the original launch's, RP 5.13.5+) |
 | `--skipped-issue` | | `SKIPPED_ISSUE` | `true` | Skipped tests are "To Investigate" (`true`) or "No Defect" (`false`) |
@@ -272,7 +272,10 @@ go test -json ./... | gorp report test2json --quality-gate-check
 Each package is a `SUITE`, each test a `STEP`, and each subtest (`t.Run`) a `STEP` nested under its
 parent test. ReportPortal counts executions only for `STEP` items without children, so every test case is
 counted once (a test with subtests is not counted itself). `t.Skip` tests are `SKIPPED`; they are
-"To Investigate" unless `--skipped-issue=false`. The launch gets the system attributes `agent`, `os`, `go`
+"To Investigate" unless `--skipped-issue=false`. The launch and the suites are finished without a status, so
+the server computes it: a skipped test makes them `FAILED`, also with `--skipped-issue=false`
+(`--launch-status PASSED` forces a green launch). A test whose subtest
+is skipped is finished `FAILED`; a package that can't be built is a `FAILED` suite with the build output. The launch gets the system attributes `agent`, `os`, `go`
 and `skippedIssue`. With `--print-launch-uuid` the launch link is printed as well (`ReportPortal Launch: <url>`).
 
 ### Go 1.27+ output handling

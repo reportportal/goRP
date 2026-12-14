@@ -134,7 +134,7 @@ func newReporter(
 	r := &reporter{
 		ctx:              ctx,
 		input:            input,
-		launchName:       gorppkg.Truncate(launchName, gorppkg.MaxLaunchNameLength),
+		launchName:       cutLaunchName(launchName),
 		launchAttributes: attributes,
 		client:           client,
 		tests:            map[string]string{},
@@ -269,7 +269,7 @@ func (r *reporter) interrupt(endTime time.Time) {
 
 func (r *reporter) startSuite(ev *testEvent) (string, error) {
 	rs, err := r.client.StartTest(r.ctx, &openapi.StartTestItemRQ{
-		Name:       gorppkg.Truncate(ev.Package, gorppkg.MaxItemNameLength),
+		Name:       cutItemName(ev.Package),
 		StartTime:  ev.Time,
 		LaunchUuid: r.launchUUID,
 		HasStats:   openapi.PtrBool(true),
@@ -316,7 +316,7 @@ func (r *reporter) startTest(ev *testEvent) error {
 		parentID = suiteID
 	}
 	rs, err := r.client.StartChildTest(r.ctx, parentID, &openapi.StartTestItemRQ{
-		Name:       gorppkg.Truncate(name, gorppkg.MaxItemNameLength),
+		Name:       cutItemName(name),
 		StartTime:  ev.Time,
 		LaunchUuid: r.launchUUID,
 		HasStats:   openapi.PtrBool(true),

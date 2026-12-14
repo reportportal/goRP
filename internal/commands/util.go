@@ -82,7 +82,27 @@ func limitAttributes(user, system []openapi.ItemAttributesRQ) []openapi.ItemAttr
 		user = user[:keep]
 	}
 
-	return gorppkg.TruncateAttributes(append(slices.Clip(user), system...))
+	// only the user's attributes are cut: the system ones are gorp's own and fit
+	return append(gorppkg.TruncateAttributes(slices.Clip(user)), system...)
+}
+
+// cutLaunchName cuts a launch name to what the server accepts (RPI-LIMIT-001).
+func cutLaunchName(name string) string {
+	return cutName("launch", name, gorppkg.MaxLaunchNameLength)
+}
+
+// cutItemName cuts a test item name to what the server accepts (RPI-LIMIT-001).
+func cutItemName(name string) string {
+	return cutName("item", name, gorppkg.MaxItemNameLength)
+}
+
+func cutName(kind, name string, limit int) string {
+	cut := gorppkg.Truncate(name, limit)
+	if cut != name {
+		slog.Debug("name cut to the server limit", "kind", kind, "limit", limit, "name", cut)
+	}
+
+	return cut
 }
 
 func checkStdinEmpty() error {

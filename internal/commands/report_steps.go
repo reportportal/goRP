@@ -249,7 +249,7 @@ func startLaunchStep(ctx context.Context, cfg *clientConfig, cmd *cli.Command) (
 	client := buildReportingClient(ctx, cfg)
 
 	rq := &openapi.StartLaunchRQ{
-		Name:      gorppkg.Truncate(cmd.String("name"), gorppkg.MaxLaunchNameLength),
+		Name:      cutLaunchName(cmd.String("name")),
 		StartTime: time.Now(),
 		Mode:      openapi.PtrString(mode),
 	}
@@ -315,7 +315,7 @@ func startTestStep(ctx context.Context, cfg *clientConfig, cmd *cli.Command) (st
 
 	rq := &openapi.StartTestItemRQ{
 		LaunchUuid: cmd.String("launch-uuid"),
-		Name:       gorppkg.Truncate(cmd.String("name"), gorppkg.MaxItemNameLength),
+		Name:       cutItemName(cmd.String("name")),
 		Type:       itemType,
 		StartTime:  time.Now(),
 		HasStats:   openapi.PtrBool(cmd.Bool("has-stats")),
@@ -326,9 +326,8 @@ func startTestStep(ctx context.Context, cfg *clientConfig, cmd *cli.Command) (st
 		rq.RetryOf = openapi.PtrString(retryOf)
 	}
 	if testCaseID := cmd.String("test-case-id"); testCaseID != "" {
-		rq.TestCaseId = openapi.PtrString(
-			gorppkg.BoundedID(testCaseID, gorppkg.MaxTestCaseIDLength),
-		)
+		// sent as given (RPI-ID-002): the server shortens an over-long testCaseId itself, without an error
+		rq.TestCaseId = openapi.PtrString(testCaseID)
 	}
 	if desc := cmd.String("description"); desc != "" {
 		rq.Description = openapi.PtrString(desc)

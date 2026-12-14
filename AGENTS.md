@@ -15,6 +15,7 @@ A Go CLI tool (`gorp`) and library (`pkg/gorp`) for [ReportPortal](https://repor
 | `pkg/gorp/` | Hand-written public library (see below) |
 | `pkg/openapi/` | **Generated** OpenAPI client — never edit manually |
 | `examples/showcase/` | Runnable `pkg/gorp` example: a rich launch (attribute contract, nesting, parameters, fixtures, retries, defect types, reruns) |
+| `conformance/` | rp-skills showcase tests for `report test2json` (`conformance` build tag, never run by `go test ./...`/CI), `showcase.json` manifest, `run.sh`; see its README |
 | `scripts/` | OpenAPI spec preprocessing filter (`openapi-preprocess.jq`, run through the `jq` Docker image), generator ignore list (`openapi-generator-ignore`), short-name type aliases template (`openapi-compat/`) |
 | `Taskfile.yml` | Task runner for build, test, lint, fmt, OpenAPI codegen |
 | `.claude/skills/reportportal/` | Skill for CLI/library reporting workflows (`start-launch`, `test2json`, quality gates, etc.). `.cursor/skills/reportportal/SKILL.md` symlinks to it — same file, don't edit both |
@@ -86,6 +87,7 @@ against a fixed enum — pass any value `slog.Level.UnmarshalText` accepts (`deb
 | Build binary → `bin/gorp` | `task build` |
 | Run tests (with coverage) | `task test` |
 | End-to-end tests against a real ReportPortal (not run by CI) | `task e2e` (see below) |
+| Showcase conformance against a sandbox ReportPortal (not run by CI) | `task conformance -- --sandbox --cleanup` (see `conformance/README.md`) |
 | Lint (Docker, golangci-lint v2.15.0) | `task lint` |
 | Format (Docker) | `task fmt` |
 | Regenerate OpenAPI client | `task generate-openapi-client` (runs `preprocess:schema` first, formats the output with `gofmt`, then swaps the result into `pkg/openapi/` only on success) |

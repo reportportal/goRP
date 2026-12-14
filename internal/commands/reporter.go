@@ -39,6 +39,10 @@ const (
 	testOutputTypeErrorContinue = "error-continue"
 )
 
+// panicPrefix starts the message of a panic that ends the test binary ("panic: test timed out ..." too).
+// The runtime prints it, and the goroutine traces after it, with no OutputType, even in Go 1.27+.
+const panicPrefix = "panic: "
+
 // testEvent represents a golang test event string
 // The Action field is one of a fixed set of action descriptions:
 //
@@ -100,6 +104,10 @@ type reporter struct {
 	agentVersion string
 	// analyticsDone is closed when the usage event of the launch start was sent; nil if none was started
 	analyticsDone chan struct{}
+	// panicLog is the ERROR log that collects a panic and its goroutine traces while they are being printed;
+	// panicTest is the package and test it belongs to (see panicKey). nil when no panic block is open.
+	panicLog  *openapi.SaveLogRQ
+	panicTest string
 }
 
 // reporterOptions are the optional settings of the test2json reporter.
@@ -161,6 +169,10 @@ func newReporter(
 }
 
 func (r *reporter) reportEvent(ev *testEvent) error {
+	if ev.Action != testActionOutput {
+		// a panic's output ends with the test's (or the package's) result
+		r.panicLog = nil
+	}
 	var err error
 	switch ev.Action {
 	case testActionStart:
@@ -411,6 +423,9 @@ func (r *reporter) log(ev *testEvent) {
 	if ev.Output == "" {
 		return
 	}
+	if r.continuePanic(ev) {
+		return
+	}
 	if shouldMergeOutput(ev) && len(r.logs) > 0 {
 		lastLog := r.logs[len(r.logs)-1]
 		lastLog.Message = openapi.PtrString(lastLog.GetMessage() + "\n" + ev.Output)
@@ -428,7 +443,39 @@ func (r *reporter) log(ev *testEvent) {
 		rq.ItemUuid = openapi.PtrString(itemUUID)
 	}
 	r.logs = append(r.logs, rq)
+	if startsPanic(ev) {
+		// keep the log out of the next batch until the traces that follow are added to it
+		rq.Level = openapi.PtrString(gorppkg.LogLevelError)
+		r.panicLog, r.panicTest = rq, panicKey(ev)
+		return
+	}
 	r.flushLogs(false)
+}
+
+// startsPanic reports whether ev is the first line of a panic that ends the test binary. A t.Log line
+// that happens to contain "panic: " is indented with its file and line, so it never matches.
+func startsPanic(ev *testEvent) bool {
+	return ev.OutputType == "" && strings.HasPrefix(ev.Output, panicPrefix)
+}
+
+func panicKey(ev *testEvent) string {
+	return ev.Package + "\x00" + ev.Test
+}
+
+// continuePanic adds ev to the open panic log, as is: the panic message and the goroutine traces after it,
+// blank lines included, become one ERROR log. Output of another test or with an OutputType closes the block.
+func (r *reporter) continuePanic(ev *testEvent) bool {
+	if r.panicLog == nil {
+		return false
+	}
+	// the identity check also guarantees the log was not handed to a batch that is being sent
+	if ev.OutputType != "" || panicKey(ev) != r.panicTest || len(r.logs) == 0 ||
+		r.logs[len(r.logs)-1] != r.panicLog {
+		r.panicLog = nil
+		return false
+	}
+	r.panicLog.Message = openapi.PtrString(r.panicLog.GetMessage() + ev.Output)
+	return true
 }
 
 // logItemUUID returns the test the event belongs to, or the package's suite for package-level output.

@@ -287,6 +287,8 @@ field: `"frame"` (test framing like `=== RUN`/`--- FAIL:`), `"error"` (first chu
   RP log instead of several.
 - Fall back to the pre-1.27 heuristic (tab-indented continuation lines) when `OutputType` is absent,
   so older Go toolchains still work.
+- Send a panic that ends the test binary (`panic: ...`, also `panic: test timed out after ...`) and
+  the goroutine traces after it as one `ERROR` log: the runtime prints them with no `OutputType`.
 
 No flags are needed to enable this — it's automatic based on whether the incoming stream has
 `OutputType` set. See `internal/commands/reporter.go` (`logLevelForOutputType`, `shouldMergeOutput`)

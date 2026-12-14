@@ -112,6 +112,9 @@ func TestMain(m *testing.M) {
 }
 
 func run(m *testing.M) int {
+	// no usage analytics from the tests: the gorp binaries inherit it
+	_ = os.Setenv(gorp.AnalyticsDisableEnv, "1")
+
 	dir, err := os.MkdirTemp("", "gorp-e2e-")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "e2e:", err)

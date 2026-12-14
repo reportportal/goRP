@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -31,6 +32,12 @@ const (
 	testActionPause  = "pause"
 	testActionCont   = "cont"
 )
+
+// buildActionOutput is a build event of `go test -json` (Go 1.24+, see `go help buildjson`): a line of
+// the output of a failed build. Build events come from the go command, not from test2json: they carry
+// an ImportPath instead of a Package and have no Time. The "fail" event of a package that could not be
+// built names that ImportPath in FailedBuild.
+const buildActionOutput = "build-output"
 
 // test2json OutputType values (Go 1.27+); see cmd/test2json documentation.
 const (
@@ -62,6 +69,7 @@ type testEvent struct {
 	Output      string    `json:"output"`
 	OutputType  string    `json:"OutputType,omitempty"`
 	FailedBuild string    `json:"FailedBuild,omitempty"`
+	ImportPath  string    `json:"ImportPath,omitempty"`
 }
 
 type reporter struct {
@@ -72,6 +80,14 @@ type reporter struct {
 	launchUUID string
 	// failedTests are the packages with a failed test: ReportPortal computes FAILED for their suites
 	failedTests map[string]bool
+	// notPassedChildren are the tests with a subtest that did not pass: ReportPortal computes a
+	// container's status from its direct children only, so such a test is finished FAILED, also when
+	// go test passed it (a skipped subtest)
+	notPassedChildren map[string]bool
+	// buildOutput is the output of the failed builds by ImportPath, logged to the suite of the package
+	buildOutput map[string][]string
+	// pendingLogs is the package-level output of the packages without a suite yet, by package
+	pendingLogs map[string][]*openapi.SaveLogRQ
 	// openItems are the started, not yet finished items (suites and tests) in start order
 	openItems        []string
 	launchAttributes []openapi.ItemAttributesRQ
@@ -129,26 +145,29 @@ func newReporter(
 	attributes = append(attributes, gorppkg.SystemAttributes(agentName, opts.agentVersion)...)
 	attributes = append(attributes, gorppkg.SkippedIssueAttribute(opts.skippedIssue))
 	r := &reporter{
-		ctx:              ctx,
-		input:            input,
-		launchName:       launchName,
-		launchAttributes: attributes,
-		client:           client,
-		tests:            map[string]string{},
-		paused:           map[string]bool{},
-		parents:          map[string]string{},
-		suites:           map[string]string{},
-		failedTests:      map[string]bool{},
-		logs:             []*openapi.SaveLogRQ{},
-		logsBatchSize:    logsBatchSize,
-		reportEmpty:      opts.reportEmpty,
-		skippedIssue:     opts.skippedIssue,
-		description:      opts.description,
-		mode:             opts.mode,
-		rerun:            opts.rerun || opts.rerunOf != "",
-		rerunOf:          opts.rerunOf,
-		agentVersion:     opts.agentVersion,
-		legacyItems:      opts.legacyItems,
+		ctx:               ctx,
+		input:             input,
+		launchName:        launchName,
+		launchAttributes:  attributes,
+		client:            client,
+		tests:             map[string]string{},
+		paused:            map[string]bool{},
+		parents:           map[string]string{},
+		suites:            map[string]string{},
+		failedTests:       map[string]bool{},
+		notPassedChildren: map[string]bool{},
+		buildOutput:       map[string][]string{},
+		pendingLogs:       map[string][]*openapi.SaveLogRQ{},
+		logs:              []*openapi.SaveLogRQ{},
+		logsBatchSize:     logsBatchSize,
+		reportEmpty:       opts.reportEmpty,
+		skippedIssue:      opts.skippedIssue,
+		description:       opts.description,
+		mode:              opts.mode,
+		rerun:             opts.rerun || opts.rerunOf != "",
+		rerunOf:           opts.rerunOf,
+		agentVersion:      opts.agentVersion,
+		legacyItems:       opts.legacyItems,
 	}
 	if r.mode == "" {
 		r.mode = gorppkg.LaunchModes.Default
@@ -173,6 +192,8 @@ func (r *reporter) reportEvent(ev *testEvent) error {
 		err = r.startTest(ev)
 	case testActionOutput:
 		r.log(ev)
+	case buildActionOutput:
+		r.buildOutput[ev.ImportPath] = append(r.buildOutput[ev.ImportPath], ev.Output)
 	case testActionPass:
 		err = r.finish(ev, gorppkg.Statuses.Passed)
 	case testActionFail:
@@ -191,11 +212,14 @@ func (r *reporter) receive() error {
 	// the usage event never outlives the reporting; it is bounded by its own timeout
 	defer r.waitAnalytics()
 	prevEventTime := time.Now()
+	received := false
 	for ev := range r.input {
-		// start launch once
-		// when first event comes
-		if r.launchUUID == "" {
-			if err := r.startLaunch(ev.Time); err != nil {
+		received = true
+		// start the launch once, at the first event with a time: the build events (build-output,
+		// build-fail) that come first when a package can't be built have none, and their output only
+		// needs to be kept until the package fails
+		if r.launchUUID == "" && (!ev.Time.IsZero() || ev.ImportPath == "") {
+			if err := r.startLaunch(eventTime(ev)); err != nil {
 				slog.Error(err.Error())
 				return err
 			}
@@ -209,7 +233,16 @@ func (r *reporter) receive() error {
 
 		// remember last's event time
 		// for RP's finishLaunch
-		prevEventTime = ev.Time
+		if !ev.Time.IsZero() {
+			prevEventTime = ev.Time
+		}
+	}
+	// the input had build events only
+	if r.launchUUID == "" && received && r.ctx.Err() == nil {
+		if err := r.startLaunch(prevEventTime); err != nil {
+			slog.Error(err.Error())
+			return err
+		}
 	}
 
 	// the input ended because we were canceled, not because the test run is complete
@@ -218,7 +251,10 @@ func (r *reporter) receive() error {
 		return r.ctx.Err()
 	}
 
-	// make sure we flush all logs that are left
+	// output of packages that never ended goes to the launch; then flush all logs that are left
+	for _, pkg := range slices.Sorted(maps.Keys(r.pendingLogs)) {
+		r.sendPendingLogs(pkg, "")
+	}
 	r.flushLogs(true)
 	// wait for all log batch goroutines and surface any failures
 	if err := r.errGroup.Wait(); err != nil {
@@ -262,10 +298,23 @@ func (r *reporter) interrupt(endTime time.Time) {
 	}
 }
 
+// eventTime is the time of the event, or now for an event without one.
+func eventTime(ev *testEvent) time.Time {
+	if ev.Time.IsZero() {
+		return time.Now()
+	}
+	return ev.Time
+}
+
 func (r *reporter) startSuite(ev *testEvent) (string, error) {
+	return r.startSuiteAt(ev.Package, ev.Time)
+}
+
+// startSuiteAt starts the suite of a package and attaches the package's output received so far to it.
+func (r *reporter) startSuiteAt(pkg string, startTime time.Time) (string, error) {
 	rs, err := r.client.StartTest(r.ctx, &openapi.StartTestItemRQ{
-		Name:       ev.Package,
-		StartTime:  ev.Time,
+		Name:       pkg,
+		StartTime:  startTime,
 		LaunchUuid: r.launchUUID,
 		HasStats:   openapi.PtrBool(true),
 		Type:       string(gorppkg.TestItemTypes.Suite),
@@ -278,9 +327,27 @@ func (r *reporter) startSuite(ev *testEvent) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	r.suites[ev.Package] = id
+	r.suites[pkg] = id
 	r.openItems = append(r.openItems, id)
+	r.sendPendingLogs(pkg, id)
 	return id, nil
+}
+
+// sendPendingLogs sends the package-level output kept for a package without a suite, attached to the
+// item (empty: the launch).
+func (r *reporter) sendPendingLogs(pkg, itemUUID string) {
+	pending := r.pendingLogs[pkg]
+	if len(pending) == 0 {
+		return
+	}
+	delete(r.pendingLogs, pkg)
+	for _, rq := range pending {
+		if itemUUID != "" {
+			rq.ItemUuid = openapi.PtrString(itemUUID)
+		}
+		r.logs = append(r.logs, rq)
+	}
+	r.flushLogs(false)
 }
 
 // startTest starts a test as a STEP: ReportPortal counts executions (total, passed, failed, skipped)
@@ -410,11 +477,29 @@ func (r *reporter) log(ev *testEvent) {
 	if ev.Output == "" {
 		return
 	}
-	if shouldMergeOutput(ev) && len(r.logs) > 0 {
-		lastLog := r.logs[len(r.logs)-1]
+	itemUUID := r.logItemUUID(ev)
+	if ev.Test == "" && itemUUID == "" {
+		// package-level output before the package has a suite: it is attached to the suite once there
+		// is one (e.g. "FAIL pkg [build failed]"), or to the launch when the package ends without one
+		r.pendingLogs[ev.Package] = r.appendLog(r.pendingLogs[ev.Package], ev, "")
+		return
+	}
+	r.logs = r.appendLog(r.logs, ev, itemUUID)
+	r.flushLogs(false)
+}
+
+// appendLog adds the output of ev to logs: merged into the last entry when it continues it, or as a
+// new entry attached to the item (empty: the launch).
+func (r *reporter) appendLog(
+	logs []*openapi.SaveLogRQ,
+	ev *testEvent,
+	itemUUID string,
+) []*openapi.SaveLogRQ {
+	if shouldMergeOutput(ev) && len(logs) > 0 {
+		lastLog := logs[len(logs)-1]
 		lastLog.Message = openapi.PtrString(lastLog.GetMessage() + "\n" + ev.Output)
 		lastLog.Level = openapi.PtrString(gorppkg.LogLevelError)
-		return
+		return logs
 	}
 
 	rq := &openapi.SaveLogRQ{
@@ -423,11 +508,10 @@ func (r *reporter) log(ev *testEvent) {
 		Time:       ev.Time,
 		Message:    openapi.PtrString(ev.Output),
 	}
-	if itemUUID := r.logItemUUID(ev); itemUUID != "" {
+	if itemUUID != "" {
 		rq.ItemUuid = openapi.PtrString(itemUUID)
 	}
-	r.logs = append(r.logs, rq)
-	r.flushLogs(false)
+	return append(logs, rq)
 }
 
 // logItemUUID returns the test the event belongs to, or the package's suite for package-level output.
@@ -531,6 +615,15 @@ func (r *reporter) finishTest(ev *testEvent, status gorppkg.Status) error {
 	testName := r.getTestName(ev)
 	testID := r.tests[testName]
 
+	// a test with subtests is finished with the status ReportPortal would compute from them: FAILED
+	// when one of them did not pass, which go test doesn't do for a skipped subtest
+	if status == gorppkg.Statuses.Passed && r.notPassedChildren[testName] {
+		status = gorppkg.Statuses.Failed
+	}
+	if parent := r.parents[testName]; parent != "" && status != gorppkg.Statuses.Passed {
+		r.notPassedChildren[parent] = true
+	}
+
 	rq := &openapi.FinishTestItemRQ{
 		EndTime:    ev.Time,
 		Status:     status.Ptr(),
@@ -591,22 +684,48 @@ func (r *reporter) finishSuite(ev *testEvent, status gorppkg.Status) error {
 		case ownFailure:
 			// the package failed before any test was started (e.g. it could not be built): without a
 			// suite, nothing in the launch would show the failure
+			startTime := ev.Time
+			if pending := r.pendingLogs[ev.Package]; len(pending) > 0 &&
+				pending[0].Time.Before(startTime) {
+				startTime = pending[0].Time // the suite covers its output, e.g. "FAIL pkg [build failed]"
+			}
+			r.logBuildOutput(ev, startTime)
 			var err error
-			if suiteID, err = r.startSuite(ev); err != nil {
+			if suiteID, err = r.startSuiteAt(ev.Package, startTime); err != nil {
 				return err
 			}
 		case !r.reportEmpty || status == gorppkg.Statuses.Skipped:
 			// the package had no tests (or, for "skip", no test files), so no suite was started and
-			// there is nothing to finish
+			// there is nothing to finish; its output goes to the launch
+			r.sendPendingLogs(ev.Package, "")
 			return nil
 		default:
 			return fmt.Errorf("unable to find suiteID for package: %s", ev.Package)
 		}
 	}
 
+	if found {
+		r.logBuildOutput(ev, ev.Time)
+		r.sendPendingLogs(ev.Package, suiteID)
+	}
 	var rqStatus *string
 	if ownFailure {
 		rqStatus = status.Ptr()
 	}
 	return r.finishItem(r.ctx, suiteID, ev.Time, rqStatus)
+}
+
+// logBuildOutput queues the output of the failed build of the package as one ERROR log of its suite. It
+// is called just before the suite is started, or when it exists, so the suite gets it first.
+func (r *reporter) logBuildOutput(ev *testEvent, logTime time.Time) {
+	output := r.buildOutput[ev.FailedBuild]
+	if ev.FailedBuild == "" || len(output) == 0 {
+		return
+	}
+	r.pendingLogs[ev.Package] = append([]*openapi.SaveLogRQ{{
+		LaunchUuid: r.launchUUID,
+		Level:      openapi.PtrString(gorppkg.LogLevelError),
+		Time:       logTime,
+		Message:    openapi.PtrString(strings.TrimRight(strings.Join(output, ""), "\n")),
+	}}, r.pendingLogs[ev.Package]...)
 }

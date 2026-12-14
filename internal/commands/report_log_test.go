@@ -20,6 +20,7 @@ func newTestReporter() *reporter {
 		tests:         map[string]string{"pkg/TestOne": "item-1"},
 		logs:          []*openapi.SaveLogRQ{},
 		logsBatchSize: 100, // avoid async flush in unit tests
+		pendingLogs:   map[string][]*openapi.SaveLogRQ{},
 	}
 }
 

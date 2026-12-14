@@ -269,10 +269,15 @@ a random ID kept in `~/.rp/rp.properties`; nothing about your server, project or
 to any value to turn it off. The event is sent in the background and waited for 3 s at most; it never fails the
 command. The library's `ReportingClient` sends none; a Go program may call `gorp.SendLaunchStartEvent` itself.
 
-The launch and the package suites are finished without a status, so ReportPortal computes it from the tests:
-`FAILED` if any test failed or was skipped, otherwise `PASSED`. A package that failed on its own (it could not be
-built, or `TestMain` failed while its tests passed) is finished `FAILED`. The exit code of `gorp` does not depend on
-the test results. If the run is interrupted
+The launch and the package suites are finished without a status, so ReportPortal computes it from the tests
+(RPF-STATUS-005): `FAILED` if any test is not `PASSED`, otherwise `PASSED`. A skipped test makes the suite and the
+launch `FAILED`, also with `--skipped-issue=false` (the test gets no defect, but the status is still `FAILED`, as the
+server computes it). A test with subtests is finished `FAILED` when one of its subtests is not `PASSED` (e.g. skipped),
+since the server looks at direct children only. A package that failed on its own is finished `FAILED`: one that could
+not be built gets a suite with the build output as an `ERROR` log, also without `--reportEmptyPkg`; one that failed
+while its tests passed (e.g. in `TestMain`) is `FAILED` too. A package with no test files, reported with
+`--reportEmptyPkg`, is an empty suite that ReportPortal stores as `PASSED`. The exit code of `gorp` does not depend
+on the test results. If the run is interrupted
 (Ctrl-C, `SIGTERM`) or the input stream breaks midway, items that are still running are finished as `INTERRUPTED`,
 followed by the launch, so nothing is left `IN_PROGRESS`. A second Ctrl-C terminates immediately.
 

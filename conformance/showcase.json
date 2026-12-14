@@ -1,0 +1,9 @@
+{
+  "spec": "0.1.0",
+  "framework": "go test",
+  "reporter": "gorp report test2json",
+  "provides": ["parallel", "timeouts"],
+  "skip": {
+    "retry-then-pass": "go test has no retries: a failed test is not run again within the same run"
+  }
+}

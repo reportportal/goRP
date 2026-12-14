@@ -179,18 +179,17 @@ gorp report finish-test \
 
 ## 6. finish-launch
 
-Close the launch with a final status. Prints the launch UUID, then the link to the launch in the UI on the next line.
+Close the launch. Without `--status` ReportPortal computes the status from the items (`FAILED` if any is not `PASSED`), which is the recommended default. Prints the launch UUID, then the link to the launch in the UI on the next line.
 
 ```sh
 gorp report finish-launch \
-  --launch-uuid "$LAUNCH_UUID" \
-  --status PASSED
+  --launch-uuid "$LAUNCH_UUID"
 ```
 
 | Flag | Short | Env | Default | Description |
 |------|-------|-----|---------|-------------|
 | `--launch-uuid` | | `LAUNCH_UUID` | | **Required.** Launch UUID |
-| `--status` | | | | Optional. `PASSED`, `FAILED`, `STOPPED`, etc. |
+| `--status` | | | | Optional. `PASSED`, `FAILED`, `STOPPED`, etc.; overrides the computed status |
 | `--description` | | | | Appended to the description given at start |
 | `--attr` | `-a` | | | Attribute (repeatable), added to the ones given at start |
 
@@ -221,14 +220,14 @@ gorp report log --launch-uuid "$LAUNCH_UUID" --item-uuid "$TEST_UUID" \
 gorp report log --launch-uuid "$LAUNCH_UUID" --item-uuid "$TEST_UUID" \
   --message "Screenshot" --level ERROR --file fail.png
 
-# 5. Finish test + suite
+# 5. Finish test + suite (no --status for the suite: ReportPortal computes it from its children)
 gorp report finish-test \
   --launch-uuid "$LAUNCH_UUID" --item-uuid "$TEST_UUID" --status PASSED
 gorp report finish-test \
-  --launch-uuid "$LAUNCH_UUID" --item-uuid "$SUITE_UUID" --status PASSED
+  --launch-uuid "$LAUNCH_UUID" --item-uuid "$SUITE_UUID"
 
-# 6. Finish launch
-gorp report finish-launch --launch-uuid "$LAUNCH_UUID" --status PASSED
+# 6. Finish launch (no --status: computed from the items, FAILED if any is not PASSED)
+gorp report finish-launch --launch-uuid "$LAUNCH_UUID"
 ```
 
 ---

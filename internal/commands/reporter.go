@@ -70,7 +70,8 @@ type reporter struct {
 	client     *gorppkg.ReportingClient
 	launchName string
 	launchUUID string
-	failed     bool
+	// failedTests are the packages with a failed test: ReportPortal computes FAILED for their suites
+	failedTests map[string]bool
 	// openItems are the started, not yet finished items (suites and tests) in start order
 	openItems        []string
 	launchAttributes []openapi.ItemAttributesRQ
@@ -137,6 +138,7 @@ func newReporter(
 		paused:           map[string]bool{},
 		parents:          map[string]string{},
 		suites:           map[string]string{},
+		failedTests:      map[string]bool{},
 		logs:             []*openapi.SaveLogRQ{},
 		logsBatchSize:    logsBatchSize,
 		reportEmpty:      opts.reportEmpty,
@@ -224,13 +226,10 @@ func (r *reporter) receive() error {
 		return fmt.Errorf("reporting logs: %w", err)
 	}
 
-	// finish launch if started
+	// finish launch if started, without a status: ReportPortal computes it from the items, FAILED as
+	// soon as one of them is not PASSED (a failed or skipped test, a package that failed)
 	if r.launchUUID != "" {
-		status := gorppkg.Statuses.Passed
-		if r.failed {
-			status = gorppkg.Statuses.Failed
-		}
-		if err := r.finishLaunch(r.ctx, status, prevEventTime); err != nil {
+		if err := r.finishLaunch(r.ctx, nil, prevEventTime); err != nil {
 			return err
 		}
 	}
@@ -254,11 +253,11 @@ func (r *reporter) interrupt(endTime time.Time) {
 	// so finish them first, innermost first, to keep the INTERRUPTED status of the launch.
 	for len(r.openItems) > 0 {
 		id := r.openItems[len(r.openItems)-1]
-		if err := r.finishItem(ctx, id, endTime, gorppkg.Statuses.Interrupted); err != nil {
+		if err := r.finishItem(ctx, id, endTime, gorppkg.Statuses.Interrupted.Ptr()); err != nil {
 			slog.Warn("unable to finish interrupted item", "item", id, "error", err)
 		}
 	}
-	if err := r.finishLaunch(ctx, gorppkg.Statuses.Interrupted, endTime); err != nil {
+	if err := r.finishLaunch(ctx, gorppkg.Statuses.Interrupted.Ptr(), endTime); err != nil {
 		slog.Warn("unable to finish interrupted launch", "error", err)
 	}
 }
@@ -512,13 +511,14 @@ func (r *reporter) waitAnalytics() {
 	}
 }
 
+// finishLaunch finishes the launch; a nil status lets ReportPortal compute it from the items.
 func (r *reporter) finishLaunch(
 	ctx context.Context,
-	status gorppkg.Status,
+	status *string,
 	endTime time.Time,
 ) error {
 	rs, err := r.client.FinishLaunch(ctx, r.launchUUID, &openapi.FinishExecutionRQ{
-		Status:  status.Ptr(),
+		Status:  status,
 		EndTime: endTime,
 	})
 	if err == nil && rs != nil {
@@ -542,17 +542,17 @@ func (r *reporter) finishTest(ev *testEvent, status gorppkg.Status) error {
 	return r.finishItemRQ(r.ctx, testID, rq)
 }
 
-// finishItem finishes a suite or a test. The item is not open anymore even if the request fails:
-// it must not be retried as interrupted.
+// finishItem finishes a suite or a test; a nil status lets ReportPortal compute it from the children.
+// The item is not open anymore even if the request fails: it must not be retried as interrupted.
 func (r *reporter) finishItem(
 	ctx context.Context,
 	id string,
 	endTime time.Time,
-	status gorppkg.Status,
+	status *string,
 ) error {
 	return r.finishItemRQ(ctx, id, &openapi.FinishTestItemRQ{
 		EndTime:    endTime,
-		Status:     status.Ptr(),
+		Status:     status,
 		LaunchUuid: r.launchUUID,
 	})
 }
@@ -570,25 +570,43 @@ func (r *reporter) finishItemRQ(
 }
 
 func (r *reporter) finish(ev *testEvent, status gorppkg.Status) error {
-	if status == gorppkg.Statuses.Failed {
-		r.failed = true
-	}
 	if ev.Test == "" {
 		return r.finishSuite(ev, status)
+	}
+	if status == gorppkg.Statuses.Failed {
+		r.failedTests[ev.Package] = true
 	}
 	return r.finishTest(ev, status)
 }
 
+// finishSuite finishes the suite of a package. ReportPortal computes the status of a suite from its
+// tests, so it is sent only for a failure of the package itself, which its tests don't show: a build
+// failure, or a failure with no failed test (TestMain, a panic in init, a test binary that exits).
 func (r *reporter) finishSuite(ev *testEvent, status gorppkg.Status) error {
+	ownFailure := status == gorppkg.Statuses.Failed &&
+		(ev.FailedBuild != "" || !r.failedTests[ev.Package])
 	suiteID, found := r.suites[ev.Package]
 	if !found {
-		// the package had no tests (or, for "skip", no test files), so no suite was started and
-		// there is nothing to finish
-		if !r.reportEmpty || status == gorppkg.Statuses.Skipped {
+		switch {
+		case ownFailure:
+			// the package failed before any test was started (e.g. it could not be built): without a
+			// suite, nothing in the launch would show the failure
+			var err error
+			if suiteID, err = r.startSuite(ev); err != nil {
+				return err
+			}
+		case !r.reportEmpty || status == gorppkg.Statuses.Skipped:
+			// the package had no tests (or, for "skip", no test files), so no suite was started and
+			// there is nothing to finish
 			return nil
+		default:
+			return fmt.Errorf("unable to find suiteID for package: %s", ev.Package)
 		}
-		return fmt.Errorf("unable to find suiteID for package: %s", ev.Package)
 	}
 
-	return r.finishItem(r.ctx, suiteID, ev.Time, status)
+	var rqStatus *string
+	if ownFailure {
+		rqStatus = status.Ptr()
+	}
+	return r.finishItem(r.ctx, suiteID, ev.Time, rqStatus)
 }

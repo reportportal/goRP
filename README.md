@@ -269,7 +269,10 @@ a random ID kept in `~/.rp/rp.properties`; nothing about your server, project or
 to any value to turn it off. The event is sent in the background and waited for 3 s at most; it never fails the
 command. The library's `ReportingClient` sends none; a Go program may call `gorp.SendLaunchStartEvent` itself.
 
-The launch finishes as `FAILED` if any test or package failed, otherwise `PASSED`. If the run is interrupted
+The launch and the package suites are finished without a status, so ReportPortal computes it from the tests:
+`FAILED` if any test failed or was skipped, otherwise `PASSED`. A package that failed on its own (it could not be
+built, or `TestMain` failed while its tests passed) is finished `FAILED`. The exit code of `gorp` does not depend on
+the test results. If the run is interrupted
 (Ctrl-C, `SIGTERM`) or the input stream breaks midway, items that are still running are finished as `INTERRUPTED`,
 followed by the launch, so nothing is left `IN_PROGRESS`. A second Ctrl-C terminates immediately.
 
@@ -412,13 +415,13 @@ gorp report finish-test \
 Finish a launch. Prints the launch UUID and, on the next line, the link to the launch in the ReportPortal UI.
 
 ```sh
-gorp report finish-launch --launch-uuid "$LAUNCH_UUID" --status PASSED
+gorp report finish-launch --launch-uuid "$LAUNCH_UUID"
 ```
 
 | Flag | Short | Env var | Default | Description |
 |------|-------|---------|---------|-------------|
 | `--launch-uuid` | | `LAUNCH_UUID` | | **Required.** Launch UUID |
-| `--status` | | | | Launch status: `PASSED`, `FAILED`, `STOPPED`, etc. |
+| `--status` | | | | Launch status: `PASSED`, `FAILED`, `STOPPED`, etc. Leave it out to let ReportPortal compute it from the items |
 | `--description` | | | | Text appended to the launch description given at start |
 | `--attr` | `-a` | | | Attribute. Repeatable. Added to the ones given at start. |
 

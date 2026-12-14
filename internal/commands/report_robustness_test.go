@@ -3,6 +3,7 @@ package commands
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -29,6 +30,7 @@ type recordingServer struct {
 	logBodies     []string
 	launchFinish  []string // request bodies of launch finish calls
 	itemFinishes  []string // "<path> <body>" of item finish calls, in order
+	testStarts    int      // child items started so far; they get the IDs test-1, test-2, ...
 	failLogSaving bool
 	onItemStart   func() // optional hook; the handler then blocks until the client gives up
 }
@@ -74,7 +76,11 @@ func newRecordingServer(t *testing.T, project string, failLogSaving bool) *recor
 			reply(w, map[string]string{"id": "suite-1"})
 			return
 		}
-		reply(w, map[string]string{"id": "test-1"})
+		rs.mu.Lock()
+		rs.testStarts++
+		id := fmt.Sprintf("test-%d", rs.testStarts)
+		rs.mu.Unlock()
+		reply(w, map[string]string{"id": id})
 	})
 	mux.HandleFunc("PUT "+prefix+"/item/", func(w http.ResponseWriter, r *http.Request) {
 		rs.mu.Lock()

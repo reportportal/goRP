@@ -39,6 +39,43 @@ const (
 	testOutputTypeErrorContinue = "error-continue"
 )
 
+// test2json output lines that tell why a package ended while some of its tests were still running.
+// go test gives such a test no "fail" of its own: only the package fails.
+const (
+	// timeoutPanicPrefix starts the panic of the test binary when the -timeout of go test hits.
+	timeoutPanicPrefix = "panic: test timed out after "
+	// signalPrefix starts the line go test prints when the test binary was killed by a signal.
+	signalPrefix = "signal: "
+)
+
+// interruptSignals are the signals in go test's "signal: <name>" line that stop a run from the outside
+// (Ctrl-C, kill). A crash signal (segmentation fault, abort trap, ...) is a failure of the test, and
+// "killed" (SIGKILL) is most often the OOM killer: those stay failures.
+var interruptSignals = []string{"interrupt", "terminated"}
+
+// cutOff is why a package ended while some of its tests were still running.
+type cutOff int
+
+const (
+	notCutOff cutOff = iota
+	// cutOffByTimeout: the -timeout of go test stopped the test binary
+	cutOffByTimeout
+	// cutOffBySignal: the test binary was killed by a signal (Ctrl-C, kill)
+	cutOffBySignal
+)
+
+// cutOffOf tells whether an output line of go test says that the test binary was stopped.
+func cutOffOf(output string) cutOff {
+	if strings.HasPrefix(output, timeoutPanicPrefix) {
+		return cutOffByTimeout
+	}
+	if name, ok := strings.CutPrefix(strings.TrimRight(output, "\r\n"), signalPrefix); ok &&
+		slices.Contains(interruptSignals, name) {
+		return cutOffBySignal
+	}
+	return notCutOff
+}
+
 // testEvent represents a golang test event string
 // The Action field is one of a fixed set of action descriptions:
 //
@@ -71,6 +108,15 @@ type reporter struct {
 	launchName string
 	launchUUID string
 	failed     bool
+	// interrupted is set when the run was interrupted: a test binary was killed by a signal, or the
+	// input ended while items were still open
+	interrupted bool
+	// cutOffs are the packages whose test binary was stopped by a timeout or a signal
+	cutOffs map[string]cutOff
+	// testPackages maps the item ID of a started test to its package
+	testPackages map[string]string
+	// failedTests are the tests that reported an error (Go 1.27+ OutputType "error") before they ended
+	failedTests map[string]bool
 	// openItems are the started, not yet finished items (suites and tests) in start order
 	openItems        []string
 	launchAttributes []openapi.ItemAttributesRQ
@@ -135,6 +181,9 @@ func newReporter(
 		client:           client,
 		tests:            map[string]string{},
 		paused:           map[string]bool{},
+		cutOffs:          map[string]cutOff{},
+		testPackages:     map[string]string{},
+		failedTests:      map[string]bool{},
 		parents:          map[string]string{},
 		suites:           map[string]string{},
 		logs:             []*openapi.SaveLogRQ{},
@@ -170,6 +219,7 @@ func (r *reporter) reportEvent(ev *testEvent) error {
 	case testActionRun:
 		err = r.startTest(ev)
 	case testActionOutput:
+		r.noteOutput(ev)
 		r.log(ev)
 	case testActionPass:
 		err = r.finish(ev, gorppkg.Statuses.Passed)
@@ -216,6 +266,16 @@ func (r *reporter) receive() error {
 		return r.ctx.Err()
 	}
 
+	// the input ended while items were open: the producer of the stream died (killed go test),
+	// so the run is interrupted, but the launch is still finished the normal way
+	if len(r.openItems) > 0 {
+		slog.Warn("the input ended while tests were still running, finishing them as interrupted",
+			"open_items", len(r.openItems))
+		r.interrupted = true
+		r.failed = true
+		r.finishOpenItems(r.ctx, prevEventTime, func(string) bool { return true })
+	}
+
 	// make sure we flush all logs that are left
 	r.flushLogs(true)
 	// wait for all log batch goroutines and surface any failures
@@ -252,14 +312,70 @@ func (r *reporter) interrupt(endTime time.Time) {
 	}
 	// ReportPortal calculates the status of a launch that still has running items on its own (FAILED),
 	// so finish them first, innermost first, to keep the INTERRUPTED status of the launch.
-	for len(r.openItems) > 0 {
-		id := r.openItems[len(r.openItems)-1]
-		if err := r.finishItem(ctx, id, endTime, gorppkg.Statuses.Interrupted); err != nil {
+	r.finishOpenItems(ctx, endTime, func(string) bool { return true })
+	if err := r.finishLaunch(ctx, gorppkg.Statuses.Interrupted, endTime); err != nil {
+		slog.Warn("unable to finish interrupted launch", "error", err)
+	}
+}
+
+// finishOpenItems finishes the open items that match as INTERRUPTED, innermost first. A test that
+// reported an error before it was cut off is finished FAILED instead: an assertion that failed stays a
+// failure, whatever happened later. Failed requests are only logged.
+func (r *reporter) finishOpenItems(
+	ctx context.Context,
+	endTime time.Time,
+	match func(id string) bool,
+) {
+	for i := len(r.openItems) - 1; i >= 0; i-- {
+		if i >= len(r.openItems) {
+			continue
+		}
+		id := r.openItems[i]
+		if !match(id) {
+			continue
+		}
+		status := gorppkg.Statuses.Interrupted
+		if r.failedTests[id] {
+			status = gorppkg.Statuses.Failed
+		}
+		if err := r.finishItem(ctx, id, endTime, status); err != nil {
 			slog.Warn("unable to finish interrupted item", "item", id, "error", err)
 		}
 	}
-	if err := r.finishLaunch(ctx, gorppkg.Statuses.Interrupted, endTime); err != nil {
-		slog.Warn("unable to finish interrupted launch", "error", err)
+}
+
+// noteOutput remembers what an output line tells about the end of a test or of its package.
+func (r *reporter) noteOutput(ev *testEvent) {
+	if ev.Test != "" && ev.OutputType == testOutputTypeError {
+		if id, ok := r.tests[r.getTestName(ev)]; ok {
+			r.failedTests[id] = true
+		}
+	}
+	if reason := cutOffOf(ev.Output); reason != notCutOff {
+		r.cutOffs[ev.Package] = max(r.cutOffs[ev.Package], reason)
+	}
+}
+
+// finishCutOffTests finishes the tests of a package that are still open when the package ends, if
+// go test said that it stopped the test binary (timeout or signal): they have no result of their own.
+// They are finished INTERRUPTED before the suite, so that the server doesn't close them with the
+// suite's status. Without such a line (os.Exit in a test, a panic in a goroutine) the tests are left
+// to the suite as before: the package failed because of them.
+func (r *reporter) finishCutOffTests(ev *testEvent) {
+	reason := r.cutOffs[ev.Package]
+	if reason == notCutOff {
+		return
+	}
+	delete(r.cutOffs, ev.Package)
+	open := false
+	r.finishOpenItems(r.ctx, ev.Time, func(id string) bool {
+		pkg, isTest := r.testPackages[id]
+		open = open || (isTest && pkg == ev.Package)
+		return isTest && pkg == ev.Package
+	})
+	if open && reason == cutOffBySignal {
+		slog.Warn("the tests were interrupted by a signal", "package", ev.Package)
+		r.interrupted = true
 	}
 }
 
@@ -331,6 +447,7 @@ func (r *reporter) startTest(ev *testEvent) error {
 	}
 	r.tests[testID] = id
 	r.parents[testID] = parentTest
+	r.testPackages[id] = ev.Package
 	r.openItems = append(r.openItems, id)
 	return nil
 }
@@ -574,7 +691,18 @@ func (r *reporter) finish(ev *testEvent, status gorppkg.Status) error {
 		r.failed = true
 	}
 	if ev.Test == "" {
-		return r.finishSuite(ev, status)
+		// go test always fails a package whose test binary it stopped
+		if status == gorppkg.Statuses.Failed {
+			r.finishCutOffTests(ev)
+		}
+		err := r.finishSuite(ev, status)
+		// tests still open now are closed by the server with the suite's status, and the package's
+		// stream is over: they are not open anymore, also not for the end of the input
+		r.openItems = slices.DeleteFunc(
+			r.openItems,
+			func(id string) bool { return r.testPackages[id] == ev.Package },
+		)
+		return err
 	}
 	return r.finishTest(ev, status)
 }

@@ -185,3 +185,69 @@ func TestReportLaunch_BuildFailureSuite(t *testing.T) {
 		logs,
 	)
 }
+
+func TestReportLaunch_LaunchStatusFlag(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name       string
+		flag       string // value of --launch-status; empty: not given
+		wantStatus any    // status in the launch finish; nil: none sent
+	}{
+		{name: "not given", flag: "", wantStatus: nil},
+		{name: "passed", flag: "PASSED", wantStatus: "PASSED"},
+		{name: "case-insensitive", flag: " failed ", wantStatus: "FAILED"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			rec := runStatusReport(t,
+				func(file string) *cli.Command { return launchStatusCmd(file, tt.flag) },
+				event("run", "TestA"),
+				event("skip", "TestA"),
+				event("pass", ""),
+			)
+
+			assert.NotContains(
+				t,
+				rec.finishOf(t, "example/pkg"),
+				"status",
+				"suites never get the forced status",
+			)
+			rec.mu.Lock()
+			defer rec.mu.Unlock()
+			assert.Equal(t, tt.wantStatus, rec.launchEnd["status"])
+		})
+	}
+}
+
+func TestReportLaunch_InvalidLaunchStatusSendsNothing(t *testing.T) {
+	t.Parallel()
+
+	rec, srv := newHierarchyServer(t, "proj")
+	file := writeEventLines(t, event("run", "TestA"), event("pass", "TestA"), event("pass", ""))
+	cfg := &clientConfig{URL: srv.URL, Project: "proj", ApiKey: "tok"}
+
+	_, _, err := reportLaunch(t.Context(), cfg, launchStatusCmd(file, "CANCELED"))
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `invalid --launch-status "CANCELED"`)
+	assert.Contains(
+		t,
+		err.Error(),
+		"PASSED, FAILED, STOPPED, SKIPPED, INTERRUPTED, CANCELLED, INFO, WARN", //nolint:misspell // the server spelling
+	)
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	assert.Nil(t, rec.launchStart, "no launch must be started")
+	assert.Empty(t, rec.items)
+	assert.Empty(t, rec.logs)
+}
+
+// launchStatusCmd is reportCmd with --launch-status set (when value is not empty).
+func launchStatusCmd(filePath, value string) *cli.Command {
+	cmd := reportCmd(filePath, "launch", false)
+	cmd.Flags = append(cmd.Flags, &cli.StringFlag{Name: "launch-status", Value: value})
+	return cmd
+}

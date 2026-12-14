@@ -242,6 +242,7 @@ the reporter; to fully decouple them, write the stream to a file and report it a
 | `--attr` | `-a` | | | Launch attribute, format `key:value` or `value`. Repeatable. |
 | `--description` | | `LAUNCH_DESCRIPTION` | | Launch description |
 | `--mode` | | `LAUNCH_MODE` | `DEFAULT` | Launch mode: `DEFAULT` or `DEBUG` (case-insensitive). Any other value is rejected before anything is sent. |
+| `--launch-status` | | `LAUNCH_STATUS` | | Finish the launch with this status instead of the one ReportPortal computes: `PASSED`, `FAILED`, `STOPPED`, `SKIPPED`, `INTERRUPTED`, `CANCELLED`, `INFO` or `WARN` (case-insensitive). Any other value is rejected before anything is sent. Suites still get no status; an interrupted run is finished `INTERRUPTED` anyway |
 | `--rerun` | | `LAUNCH_RERUN` | `false` | Report into the latest launch with the same name instead of creating a new one |
 | `--rerun-of` | | `LAUNCH_RERUN_OF` | | UUID of the launch to rerun. Implies `--rerun`. |
 | `--reportEmptyPkg` | `--ep` | `REPORT_EMPTY_PKG` | `false` | Report packages with no test files |
@@ -269,6 +270,9 @@ a random ID kept in `~/.rp/rp.properties`; nothing about your server, project or
 to any value to turn it off. The event is sent in the background and waited for 3 s at most; it never fails the
 command. The library's `ReportingClient` sends none; a Go program may call `gorp.SendLaunchStartEvent` itself.
 
+> **Behaviour change:** a run with a skipped test now finishes `FAILED`, also with `--skipped-issue=false`.
+> Earlier versions sent `PASSED` from go test's result. Use `--launch-status PASSED` to force a green launch.
+
 The launch and the package suites are finished without a status, so ReportPortal computes it from the tests
 (RPF-STATUS-005): `FAILED` if any test is not `PASSED`, otherwise `PASSED`. A skipped test makes the suite and the
 launch `FAILED`, also with `--skipped-issue=false` (the test gets no defect, but the status is still `FAILED`, as the
@@ -276,8 +280,8 @@ server computes it). A test with subtests is finished `FAILED` when one of its s
 since the server looks at direct children only. A package that failed on its own is finished `FAILED`: one that could
 not be built gets a suite with the build output as an `ERROR` log, also without `--reportEmptyPkg`; one that failed
 while its tests passed (e.g. in `TestMain`) is `FAILED` too. A package with no test files, reported with
-`--reportEmptyPkg`, is an empty suite that ReportPortal stores as `PASSED`. The exit code of `gorp` does not depend
-on the test results. If the run is interrupted
+`--reportEmptyPkg`, is an empty suite that ReportPortal stores as `PASSED`. `--launch-status` forces the status of
+the launch (not of the suites). The exit code of `gorp` does not depend on the test results. If the run is interrupted
 (Ctrl-C, `SIGTERM`) or the input stream breaks midway, items that are still running are finished as `INTERRUPTED`,
 followed by the launch, so nothing is left `IN_PROGRESS`. A second Ctrl-C terminates immediately.
 
@@ -619,6 +623,7 @@ all, err := client.GetAllLaunchesByFilterString(ctx, "my_project",
 | `FILE` | `--file` | Input file for `report test2json` |
 | `LAUNCH_DESCRIPTION` | `--description` | Launch description for `report test2json` |
 | `LAUNCH_MODE` | `--mode` | Launch mode for `report test2json` (`DEFAULT` or `DEBUG`) |
+| `LAUNCH_STATUS` | `--launch-status` | `report test2json`: status to finish the launch with instead of the computed one |
 | `LAUNCH_RERUN` | `--rerun` | `report test2json`: rerun the latest launch with the same name |
 | `LAUNCH_RERUN_OF` | `--rerun-of` | `report test2json`: UUID of the launch to rerun |
 | `REPORT_EMPTY_PKG` | `--reportEmptyPkg` | Report packages with no tests |

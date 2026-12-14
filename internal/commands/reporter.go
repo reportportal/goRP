@@ -113,6 +113,8 @@ type reporter struct {
 	// rerun reports into an existing launch: the latest one with the same name, or rerunOf if set
 	rerun   bool
 	rerunOf string
+	// launchStatus is the status the launch is finished with (--launch-status); empty lets ReportPortal compute it
+	launchStatus gorppkg.Status
 	// agentVersion is gorp's version, sent with the usage event of the launch start
 	agentVersion string
 	// analyticsDone is closed when the usage event of the launch start was sent; nil if none was started
@@ -132,6 +134,8 @@ type reporterOptions struct {
 	// rerun reports into the latest launch with the same name; rerunOf names the launch and implies rerun
 	rerun   bool
 	rerunOf string
+	// launchStatus is the status the launch is finished with; empty lets ReportPortal compute it
+	launchStatus gorppkg.Status
 }
 
 func newReporter(
@@ -168,6 +172,7 @@ func newReporter(
 		rerunOf:           opts.rerunOf,
 		agentVersion:      opts.agentVersion,
 		legacyItems:       opts.legacyItems,
+		launchStatus:      opts.launchStatus,
 	}
 	if r.mode == "" {
 		r.mode = gorppkg.LaunchModes.Default
@@ -265,7 +270,11 @@ func (r *reporter) receive() error {
 	// finish launch if started, without a status: ReportPortal computes it from the items, FAILED as
 	// soon as one of them is not PASSED (a failed or skipped test, a package that failed)
 	if r.launchUUID != "" {
-		if err := r.finishLaunch(r.ctx, nil, prevEventTime); err != nil {
+		var status *string
+		if r.launchStatus != "" {
+			status = r.launchStatus.Ptr() // forced by the user
+		}
+		if err := r.finishLaunch(r.ctx, status, prevEventTime); err != nil {
 			return err
 		}
 	}

@@ -257,6 +257,7 @@ go test -json ./... | gorp report test2json --quality-gate-check
 | `--attr` | `-a` | | | Launch attribute `key:value` or `value` (repeatable) |
 | `--description` | | `LAUNCH_DESCRIPTION` | | Launch description |
 | `--mode` | | `LAUNCH_MODE` | `DEFAULT` | `DEFAULT` or `DEBUG` (case-insensitive); other values are rejected before anything is sent |
+| `--launch-status` | | `LAUNCH_STATUS` | | Force the launch status (`PASSED`, `FAILED`, `STOPPED`, `SKIPPED`, `INTERRUPTED`, `CANCELLED`, `INFO`, `WARN`; case-insensitive) instead of the computed one; other values are rejected before anything is sent. Suites still get none; an interrupt still sends `INTERRUPTED` |
 | `--rerun` | | `LAUNCH_RERUN` | `false` | Report into the latest launch with the same name (404 from the server if there is none) |
 | `--rerun-of` | | `LAUNCH_RERUN_OF` | | UUID of the launch to rerun; implies `--rerun`. The printed UUID is the one the server returns (the original launch's, RP 5.13.5+) |
 | `--skipped-issue` | | `SKIPPED_ISSUE` | `true` | Skipped tests are "To Investigate" (`true`) or "No Defect" (`false`) |
@@ -272,7 +273,8 @@ Each package is a `SUITE`, each test a `STEP`, and each subtest (`t.Run`) a `STE
 parent test. ReportPortal counts executions only for `STEP` items without children, so every test case is
 counted once (a test with subtests is not counted itself). `t.Skip` tests are `SKIPPED`; they are
 "To Investigate" unless `--skipped-issue=false`. The launch and the suites are finished without a status, so
-the server computes it: a skipped test makes them `FAILED`, also with `--skipped-issue=false`. A test whose subtest
+the server computes it: a skipped test makes them `FAILED`, also with `--skipped-issue=false`
+(`--launch-status PASSED` forces a green launch). A test whose subtest
 is skipped is finished `FAILED`; a package that can't be built is a `FAILED` suite with the build output. The launch gets the system attributes `agent`, `os`, `go`
 and `skippedIssue`. With `--print-launch-uuid` the launch link is printed as well (`ReportPortal Launch: <url>`).
 

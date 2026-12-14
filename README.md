@@ -275,12 +275,23 @@ followed by the launch, so nothing is left `IN_PROGRESS`. A second Ctrl-C termin
 
 Tests that go test stopped without a result of their own are finished `INTERRUPTED` (no defect) before their
 package suite: when `-timeout` hits (`panic: test timed out after …`), and when the test binary is killed by a
-signal (`signal: interrupt` or `signal: terminated`; `killed`, usually the OOM killer, stays a failure). A test that reported an error (`t.Errorf`, Go
-1.27+) before that stays `FAILED`. If the input ends while tests are still running (the producer of the stream
-died), they are finished `INTERRUPTED` too. In both interrupt cases the launch is finished the normal way and the
-command exits with code `11`; a timeout alone is a test result and keeps exit code `0`. When gorp itself gets the
-signal (Ctrl-C in a terminal reaches the whole pipeline), the launch is finished `INTERRUPTED` as described above
-and the exit code is `1`.
+signal (`signal: interrupt` or `signal: terminated` as the last line before the package's `FAIL`; `killed`, usually
+the OOM killer, stays a failure). A test that reported an error (`t.Errorf`, Go 1.27+) or has a failed subtest stays
+`FAILED`. If the input ends while tests are still running (the producer of the stream died), they are finished
+`INTERRUPTED` too. In both interrupt cases the launch is finished the normal way and the command exits with code
+`11`; a timeout alone is a test result and keeps exit code `0`. When gorp itself gets the signal (Ctrl-C in a
+terminal reaches the whole pipeline), the launch is finished `INTERRUPTED` as described above and the exit code
+is `1`.
+
+Limitations: if only `go test` gets the signal, the packages that hadn't started yet send nothing, so gorp can't
+tell them from packages that don't exist; run the pipeline with `set -o pipefail` so that go test's own exit code
+fails the job. A test that failed with a bare `t.Fail()`, or any test in a stream from Go before 1.27 (no
+`OutputType`), has no error output, so if it is cut off it is `INTERRUPTED`, not `FAILED`. go test's own
+`*** Test killed with quit: ran too long` (when the test binary ignores the timeout) is not recognized: those
+tests are closed with the suite's status, as before.
+
+Changed in this version: an input that ends while tests are still running now exits with code `11` (it exited
+`0`), and tests cut off by `-timeout` or a signal are `INTERRUPTED` (they were `FAILED`).
 
 **Reruns.** `--rerun` reports into the latest launch with the same `--launchName`, `--rerun-of <uuid>`
 into that launch whatever its name. ReportPortal then updates the tests that are reported again, adds the new

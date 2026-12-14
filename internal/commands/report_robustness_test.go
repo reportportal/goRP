@@ -31,6 +31,7 @@ type recordingServer struct {
 	launchFinish  []string // request bodies of launch finish calls
 	itemFinishes  []string // "<path> <body>" of item finish calls, in order
 	testStarts    int      // child items started so far; they get the IDs test-1, test-2, ...
+	suiteStarts   int      // root items started so far; they get the IDs suite-1, suite-2, ...
 	failLogSaving bool
 	onItemStart   func() // optional hook; the handler then blocks until the client gives up
 }
@@ -73,7 +74,11 @@ func newRecordingServer(t *testing.T, project string, failLogSaving bool) *recor
 			return
 		}
 		if r.URL.Path == prefix+"/item/" {
-			reply(w, map[string]string{"id": "suite-1"})
+			rs.mu.Lock()
+			rs.suiteStarts++
+			id := fmt.Sprintf("suite-%d", rs.suiteStarts)
+			rs.mu.Unlock()
+			reply(w, map[string]string{"id": id})
 			return
 		}
 		rs.mu.Lock()

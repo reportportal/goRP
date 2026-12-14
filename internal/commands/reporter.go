@@ -44,8 +44,11 @@ const (
 const (
 	// timeoutPanicPrefix starts the panic of the test binary when the -timeout of go test hits.
 	timeoutPanicPrefix = "panic: test timed out after "
-	// signalPrefix starts the line go test prints when the test binary was killed by a signal.
+	// signalPrefix starts the line go test prints when the test binary was killed by a signal. The line
+	// may be glued to output of the test that didn't end with a newline ("partialsignal: interrupt").
 	signalPrefix = "signal: "
+	// packageFailPrefix starts go test's result frames of a failed package ("FAIL\tpkg\t0.1s", "FAIL")
+	packageFailPrefix = "FAIL"
 )
 
 // interruptSignals are the signals in go test's "signal: <name>" line that stop a run from the outside
@@ -69,9 +72,11 @@ func cutOffOf(output string) cutOff {
 	if strings.HasPrefix(output, timeoutPanicPrefix) {
 		return cutOffByTimeout
 	}
-	if name, ok := strings.CutPrefix(strings.TrimRight(output, "\r\n"), signalPrefix); ok &&
-		slices.Contains(interruptSignals, name) {
-		return cutOffBySignal
+	line := strings.TrimRight(output, "\r\n")
+	for _, name := range interruptSignals {
+		if strings.HasSuffix(line, signalPrefix+name) {
+			return cutOffBySignal
+		}
 	}
 	return notCutOff
 }
@@ -111,11 +116,13 @@ type reporter struct {
 	// interrupted is set when the run was interrupted: a test binary was killed by a signal, or the
 	// input ended while items were still open
 	interrupted bool
-	// cutOffs are the packages whose test binary was stopped by a timeout or a signal
+	// cutOffs are the packages whose test binary was stopped by a timeout or a signal. A signal line
+	// counts only while nothing but the package's FAIL frames follows it: a test may print the same text
 	cutOffs map[string]cutOff
 	// testPackages maps the item ID of a started test to its package
 	testPackages map[string]string
-	// failedTests are the tests that reported an error (Go 1.27+ OutputType "error") before they ended
+	// failedTests are the tests that reported an error (Go 1.27+ OutputType "error") or have a failed
+	// subtest: cut off later, they stay FAILED
 	failedTests map[string]bool
 	// openItems are the started, not yet finished items (suites and tests) in start order
 	openItems        []string
@@ -211,6 +218,10 @@ func newReporter(
 
 func (r *reporter) reportEvent(ev *testEvent) error {
 	var err error
+	if ev.Test != "" && ev.Action != testActionOutput {
+		// the test binary is still running, so no earlier line stopped it (a test printed it)
+		delete(r.cutOffs, ev.Package)
+	}
 	switch ev.Action {
 	case testActionStart:
 		if r.reportEmpty {
@@ -351,8 +362,14 @@ func (r *reporter) noteOutput(ev *testEvent) {
 			r.failedTests[id] = true
 		}
 	}
-	if reason := cutOffOf(ev.Output); reason != notCutOff {
-		r.cutOffs[ev.Package] = max(r.cutOffs[ev.Package], reason)
+	switch reason := cutOffOf(ev.Output); {
+	case reason != notCutOff:
+		r.cutOffs[ev.Package] = reason
+	case ev.Test == "" && strings.HasPrefix(ev.Output, packageFailPrefix):
+		// go test's result frames follow the signal line
+	case r.cutOffs[ev.Package] == cutOffBySignal:
+		// go test prints the signal line last: output after it means a test printed it
+		delete(r.cutOffs, ev.Package)
 	}
 }
 
@@ -367,13 +384,12 @@ func (r *reporter) finishCutOffTests(ev *testEvent) {
 		return
 	}
 	delete(r.cutOffs, ev.Package)
-	open := false
 	r.finishOpenItems(r.ctx, ev.Time, func(id string) bool {
 		pkg, isTest := r.testPackages[id]
-		open = open || (isTest && pkg == ev.Package)
 		return isTest && pkg == ev.Package
 	})
-	if open && reason == cutOffBySignal {
+	// also without an open test: the signal may have hit TestMain after the tests
+	if reason == cutOffBySignal {
 		slog.Warn("the tests were interrupted by a signal", "package", ev.Package)
 		r.interrupted = true
 	}
@@ -695,6 +711,7 @@ func (r *reporter) finish(ev *testEvent, status gorppkg.Status) error {
 		if status == gorppkg.Statuses.Failed {
 			r.finishCutOffTests(ev)
 		}
+		delete(r.cutOffs, ev.Package)
 		err := r.finishSuite(ev, status)
 		// tests still open now are closed by the server with the suite's status, and the package's
 		// stream is over: they are not open anymore, also not for the end of the input
@@ -704,7 +721,20 @@ func (r *reporter) finish(ev *testEvent, status gorppkg.Status) error {
 		)
 		return err
 	}
+	if status == gorppkg.Statuses.Failed {
+		r.markAncestorsFailed(ev)
+	}
 	return r.finishTest(ev, status)
+}
+
+// markAncestorsFailed remembers the parent tests of a failed test as failed: go test fails them too, so
+// when they are cut off later, they stay FAILED instead of INTERRUPTED.
+func (r *reporter) markAncestorsFailed(ev *testEvent) {
+	for parent := r.parents[r.getTestName(ev)]; parent != ""; parent = r.parents[parent] {
+		if id, ok := r.tests[parent]; ok {
+			r.failedTests[id] = true
+		}
+	}
 }
 
 func (r *reporter) finishSuite(ev *testEvent, status gorppkg.Status) error {

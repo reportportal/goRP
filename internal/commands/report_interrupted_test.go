@@ -15,7 +15,10 @@ import (
 // (signal.jsonl) or SIGTERM (sigterm.jsonl); the SIGINT stream cut after the last event of the running
 // test (eof.jsonl: the producer of the stream died); a test that fails an assertion and then hangs until
 // the timeout; parallel subtests cut off by the timeout while paused; and a panic in a goroutine (no
-// timeout, no signal).
+// timeout, no signal). Reviewer probes: a test that prints "signal: interrupt" itself (spoof.jsonl), the
+// signal line glued to test output (sig-partial.jsonl), SIGINT in TestMain after the tests
+// (sig-main.jsonl), a timeout after failed subtests (sub.jsonl), and go test ./... with interleaved
+// packages (sig-multi.jsonl, multi.jsonl).
 
 // itemFinish is one finish-item request the recording server received.
 type itemFinish struct {
@@ -117,6 +120,78 @@ func TestReportLaunch_CutOffTests(t *testing.T) {
 			wantLaunch:      "FAILED",
 		},
 		{
+			// a test prints "signal: interrupt" itself, then the binary crashes: not an interrupt
+			fixture:      "spoof.jsonl",
+			wantFinishes: []itemFinish{{"suite-1", "FAILED"}},
+			wantLaunch:   "FAILED",
+		},
+		{
+			// go test's signal line glued to test output without a newline
+			fixture:         "sig-partial.jsonl",
+			wantFinishes:    []itemFinish{{"test-1", "INTERRUPTED"}, {"suite-1", "FAILED"}},
+			wantInterrupted: true,
+			wantLaunch:      "FAILED",
+		},
+		{
+			// SIGINT in TestMain after m.Run(): no test is open, the run is interrupted all the same
+			fixture:         "sig-main.jsonl",
+			wantFinishes:    []itemFinish{{"test-1", "PASSED"}, {"suite-1", "FAILED"}},
+			wantInterrupted: true,
+			wantLaunch:      "FAILED",
+		},
+		{
+			// the parent of failed subtests stays FAILED when a later subtest times out
+			fixture: "sub.jsonl",
+			wantFinishes: []itemFinish{
+				{"test-2", "FAILED"},
+				{"test-3", "FAILED"},
+				{"test-4", "INTERRUPTED"},
+				{"test-1", "FAILED"},
+				{"suite-1", "FAILED"},
+			},
+			wantLaunch: "FAILED",
+		},
+		{
+			// go test ./... with SIGTERM to two test binaries and a timeout in a third, interleaved
+			fixture: "sig-multi.jsonl",
+			wantFinishes: []itemFinish{
+				{"test-2", "PASSED"},
+				{"test-4", "PASSED"},
+				{"test-1", "PASSED"},
+				{"test-5", "INTERRUPTED"},
+				{"suite-3", "FAILED"},
+				{"test-3", "INTERRUPTED"},
+				{"suite-2", "FAILED"},
+				{"test-7", "INTERRUPTED"},
+				{"test-6", "INTERRUPTED"},
+				{"suite-1", "FAILED"},
+			},
+			wantInterrupted: true,
+			wantLaunch:      "FAILED",
+		},
+		{
+			// go test ./... with timeouts in two packages and ordinary failures in a third, interleaved
+			fixture: "multi.jsonl",
+			wantFinishes: []itemFinish{
+				{"test-6", "FAILED"},
+				{"test-7", "PASSED"},
+				{"test-4", "PASSED"},
+				{"test-5", "PASSED"},
+				{"test-3", "FAILED"},
+				{"test-8", "PASSED"},
+				{"suite-3", "FAILED"},
+				{"test-2", "PASSED"},
+				{"test-1", "PASSED"},
+				{"test-10", "INTERRUPTED"},
+				{"test-9", "INTERRUPTED"},
+				{"suite-2", "FAILED"},
+				{"test-12", "INTERRUPTED"},
+				{"test-11", "INTERRUPTED"},
+				{"suite-1", "FAILED"},
+			},
+			wantLaunch: "FAILED",
+		},
+		{
 			// no timeout and no signal: the package failed because of the test, which is left to the
 			// suite's finish as before (the server closes it with the suite's status)
 			fixture:      "goroutine-panic.jsonl",
@@ -154,12 +229,14 @@ func TestReportTest2Json_InterruptedRunExitCode(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 
 	srv := newRecordingServer(t, "proj", false)
-	file := filepath.Join("testdata", "interrupted", "signal.jsonl")
-
-	for _, qualityGate := range []bool{false, true} {
+	for _, tc := range []struct {
+		file        string
+		qualityGate bool
+	}{{"signal.jsonl", false}, {"signal.jsonl", true}, {"eof.jsonl", false}} {
+		qualityGate := tc.qualityGate
 		cmd, out := test2jsonCmd(
 			srv.URL,
-			file,
+			filepath.Join("testdata", "interrupted", tc.file),
 			&cli.BoolFlag{Name: "quality-gate-check", Value: qualityGate},
 		)
 
@@ -171,7 +248,8 @@ func TestReportTest2Json_InterruptedRunExitCode(t *testing.T) {
 			t,
 			exitCodeInterrupted,
 			exitErr.ExitCode(),
-			"also over the quality gate check: %v",
+			"%s, quality gate check: %v",
+			tc.file,
 			qualityGate,
 		)
 		assert.Contains(t, err.Error(), "interrupted")
@@ -192,13 +270,15 @@ func TestCutOffOf(t *testing.T) {
 	t.Parallel()
 
 	tests := map[string]cutOff{
-		"panic: test timed out after 1s\n":     cutOffByTimeout,
-		"signal: interrupt\n":                  cutOffBySignal,
-		"signal: terminated\n":                 cutOffBySignal,
-		"signal: killed\n":                     notCutOff, // usually the OOM killer: a failure
-		"signal: segmentation fault\n":         notCutOff,
-		"signal: abort trap\n":                 notCutOff,
-		"    x_test.go:3: signal: interrupt\n": notCutOff,
+		"panic: test timed out after 1s\n": cutOffByTimeout,
+		"signal: interrupt\n":              cutOffBySignal,
+		"signal: terminated\n":             cutOffBySignal,
+		"signal: killed\n":                 notCutOff, // usually the OOM killer: a failure
+		"signal: segmentation fault\n":     notCutOff,
+		"signal: abort trap\n":             notCutOff,
+		// only the position tells these from go test's line, see TestReportLaunch_CutOffTests
+		"    x_test.go:3: signal: interrupt\n": cutOffBySignal,
+		"partialsignal: interrupt\n":           cutOffBySignal,
 		"panic: boom\n":                        notCutOff,
 	}
 	for output, want := range tests {

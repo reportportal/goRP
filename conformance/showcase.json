@@ -1,9 +1,12 @@
 {
-  "spec": "0.1.0",
+  "spec": "0.2.1",
   "framework": "go test",
   "reporter": "gorp report test2json",
-  "provides": ["parallel", "timeouts"],
+  "provides": ["parallel", "parameters", "timeouts"],
   "skip": {
-    "retry-then-pass": "go test has no retries: a failed test is not run again within the same run"
+    "retry-then-pass": "go test has no retries: a failed test is not run again within the same run (-count=N repeats every test, passing ones too)",
+    "nested-steps": "go test has no steps inside a test: t.Run subtests are test cases of their own, counted in the statistics (gorp reports them with hasStats true)",
+    "hook-failure": "go test has no before-each hook: setup is plain code in the test or TestMain, which test2json does not report as an item of its own",
+    "attachments": "go test output is text only and test2json has no way to carry a file, so gorp report test2json cannot attach one"
   }
 }

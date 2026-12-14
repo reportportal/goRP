@@ -249,7 +249,7 @@ func startLaunchStep(ctx context.Context, cfg *clientConfig, cmd *cli.Command) (
 	client := buildReportingClient(ctx, cfg)
 
 	rq := &openapi.StartLaunchRQ{
-		Name:      cmd.String("name"),
+		Name:      gorppkg.Truncate(cmd.String("name"), gorppkg.MaxLaunchNameLength),
 		StartTime: time.Now(),
 		Mode:      openapi.PtrString(mode),
 	}
@@ -264,9 +264,9 @@ func startLaunchStep(ctx context.Context, cfg *clientConfig, cmd *cli.Command) (
 		rq.Description = openapi.PtrString(desc)
 	}
 	// the user's attributes, then the system ones (agent, os, go), as report test2json and the Java agents send
-	rq.Attributes = append(
+	rq.Attributes = limitAttributes(
 		parseAttributes(cmd.StringSlice("attr")),
-		gorppkg.SystemAttributes(agentName, agentVersion(cmd))...,
+		gorppkg.SystemAttributes(agentName, agentVersion(cmd)),
 	)
 
 	rs, err := client.StartLaunch(ctx, rq)
@@ -315,7 +315,7 @@ func startTestStep(ctx context.Context, cfg *clientConfig, cmd *cli.Command) (st
 
 	rq := &openapi.StartTestItemRQ{
 		LaunchUuid: cmd.String("launch-uuid"),
-		Name:       cmd.String("name"),
+		Name:       gorppkg.Truncate(cmd.String("name"), gorppkg.MaxItemNameLength),
 		Type:       itemType,
 		StartTime:  time.Now(),
 		HasStats:   openapi.PtrBool(cmd.Bool("has-stats")),
@@ -326,7 +326,9 @@ func startTestStep(ctx context.Context, cfg *clientConfig, cmd *cli.Command) (st
 		rq.RetryOf = openapi.PtrString(retryOf)
 	}
 	if testCaseID := cmd.String("test-case-id"); testCaseID != "" {
-		rq.TestCaseId = openapi.PtrString(testCaseID)
+		rq.TestCaseId = openapi.PtrString(
+			gorppkg.BoundedID(testCaseID, gorppkg.MaxTestCaseIDLength),
+		)
 	}
 	if desc := cmd.String("description"); desc != "" {
 		rq.Description = openapi.PtrString(desc)
@@ -334,7 +336,7 @@ func startTestStep(ctx context.Context, cfg *clientConfig, cmd *cli.Command) (st
 	if codeRef := cmd.String("code-ref"); codeRef != "" {
 		rq.CodeRef = openapi.PtrString(codeRef)
 	}
-	if attrs := parseAttributes(cmd.StringSlice("attr")); len(attrs) > 0 {
+	if attrs := limitAttributes(parseAttributes(cmd.StringSlice("attr")), nil); len(attrs) > 0 {
 		rq.Attributes = attrs
 	}
 
@@ -418,7 +420,7 @@ func finishTestStep(ctx context.Context, cfg *clientConfig, cmd *cli.Command) er
 	if desc := cmd.String("description"); desc != "" {
 		rq.Description = openapi.PtrString(desc)
 	}
-	if attrs := parseAttributes(cmd.StringSlice("attr")); len(attrs) > 0 {
+	if attrs := limitAttributes(parseAttributes(cmd.StringSlice("attr")), nil); len(attrs) > 0 {
 		rq.Attributes = attrs
 	}
 	if issueType := cmd.String("issue-type"); issueType != "" {
@@ -447,7 +449,7 @@ func finishLaunchStep(ctx context.Context, cfg *clientConfig, cmd *cli.Command) 
 	if desc := cmd.String("description"); desc != "" {
 		rq.Description = openapi.PtrString(desc)
 	}
-	if attrs := parseAttributes(cmd.StringSlice("attr")); len(attrs) > 0 {
+	if attrs := limitAttributes(parseAttributes(cmd.StringSlice("attr")), nil); len(attrs) > 0 {
 		rq.Attributes = attrs
 	}
 

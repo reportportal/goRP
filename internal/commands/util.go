@@ -3,13 +3,16 @@ package commands
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/urfave/cli/v3"
 
+	gorppkg "github.com/reportportal/goRP/v5/pkg/gorp"
 	"github.com/reportportal/goRP/v5/pkg/openapi"
 )
 
@@ -60,6 +63,26 @@ func parseAttributes(attrArgs []string) []openapi.ItemAttributesRQ {
 	}
 
 	return attrs
+}
+
+// limitAttributes returns the user's attributes followed by the system ones, within the server's limits:
+// at most gorppkg.MaxAttributes in all (RPI-LIMIT-003), keys and values cut to gorppkg.MaxAttributeLength.
+// The system attributes are always kept; the user's attributes past the limit are dropped with a warning.
+func limitAttributes(user, system []openapi.ItemAttributesRQ) []openapi.ItemAttributesRQ {
+	if keep := max(gorppkg.MaxAttributes-len(system), 0); len(user) > keep {
+		slog.Warn(
+			"too many attributes, the ones past the limit are not sent",
+			"limit",
+			gorppkg.MaxAttributes,
+			"given",
+			len(user)+len(system),
+			"dropped",
+			len(user)-keep,
+		)
+		user = user[:keep]
+	}
+
+	return gorppkg.TruncateAttributes(append(slices.Clip(user), system...))
 }
 
 func checkStdinEmpty() error {

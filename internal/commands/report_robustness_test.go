@@ -131,7 +131,7 @@ func TestReportLaunch_LogFailureDoesNotHangAndInterruptsLaunch(t *testing.T) {
 
 	errCh := make(chan error, 1)
 	go func() {
-		_, err := reportLaunch(t.Context(), cfg, cmd)
+		_, _, err := reportLaunch(t.Context(), cfg, cmd)
 		errCh <- err
 	}()
 
@@ -165,7 +165,7 @@ func TestReportLaunch_LargeAndMalformedLines(t *testing.T) {
 	})
 
 	cfg := &clientConfig{URL: srv.URL, Project: project, ApiKey: "tok"}
-	launchID, err := reportLaunch(t.Context(), cfg, reportCmd(file, "launch", false))
+	launchID, _, err := reportLaunch(t.Context(), cfg, reportCmd(file, "launch", false))
 
 	require.NoError(t, err)
 	assert.Equal(t, "launch-uuid-1", launchID)
@@ -188,7 +188,7 @@ func TestReportLaunch_NoEmptyLogBatch(t *testing.T) {
 	})
 
 	cfg := &clientConfig{URL: srv.URL, Project: project, ApiKey: "tok"}
-	_, err := reportLaunch(t.Context(), cfg, reportCmd(file, "launch", false))
+	_, _, err := reportLaunch(t.Context(), cfg, reportCmd(file, "launch", false))
 
 	require.NoError(t, err)
 	srv.mu.Lock()
@@ -220,7 +220,7 @@ func TestReportLaunch_LaunchStatusFollowsResults(t *testing.T) {
 			})
 
 			cfg := &clientConfig{URL: srv.URL, Project: project, ApiKey: "tok"}
-			_, err := reportLaunch(t.Context(), cfg, reportCmd(file, "launch", false))
+			_, _, err := reportLaunch(t.Context(), cfg, reportCmd(file, "launch", false))
 
 			require.NoError(t, err)
 			srv.mu.Lock()
@@ -244,7 +244,7 @@ func TestReportLaunch_PackageWithoutTestsIsSkipped(t *testing.T) {
 	})
 
 	cfg := &clientConfig{URL: srv.URL, Project: project, ApiKey: "tok"}
-	_, err := reportLaunch(t.Context(), cfg, reportCmd(file, "launch", false))
+	_, _, err := reportLaunch(t.Context(), cfg, reportCmd(file, "launch", false))
 
 	require.NoError(t, err)
 	srv.mu.Lock()
@@ -258,7 +258,7 @@ func TestReportLaunch_PackageWithoutTestsIsSkipped(t *testing.T) {
 func TestReporterLog_ItemUUID(t *testing.T) {
 	t.Parallel()
 
-	rep := newTestReporter()
+	rep, rec := newTestReporter(t)
 	rep.suites = map[string]string{"p": "suite-1"}
 	rep.tests["p/TestA"] = "test-1"
 
@@ -266,10 +266,16 @@ func TestReporterLog_ItemUUID(t *testing.T) {
 	rep.log(&testEvent{Action: testActionOutput, Package: "p", Output: "package level\n"})
 	rep.log(&testEvent{Action: testActionOutput, Package: "other", Output: "no suite\n"})
 
-	require.Len(t, rep.logs, 3)
-	assert.Equal(t, "test-1", rep.logs[0].GetItemUuid())
-	assert.Equal(t, "suite-1", rep.logs[1].GetItemUuid())
-	assert.Nil(t, rep.logs[2].ItemUuid, "log without an item must not carry an empty item uuid")
+	logs := sentLogs(t, rep, rec)
+	require.Len(t, logs, 3)
+	assert.Equal(t, "test-1", logs[0]["itemUuid"])
+	assert.Equal(t, "suite-1", logs[1]["itemUuid"])
+	assert.NotContains(
+		t,
+		logs[2],
+		"itemUuid",
+		"log without an item must not carry an empty item uuid",
+	)
 }
 
 func TestEntryID(t *testing.T) {
@@ -447,7 +453,7 @@ func TestReportLaunch_CancelledContextInterruptsLaunch(t *testing.T) {
 	srv.onItemStart = cancel
 
 	cfg := &clientConfig{URL: srv.URL, Project: project, ApiKey: "tok"}
-	_, err := reportLaunch(ctx, cfg, reportCmd(file, "launch", false))
+	_, _, err := reportLaunch(ctx, cfg, reportCmd(file, "launch", false))
 	require.Error(t, err)
 
 	srv.mu.Lock()
@@ -468,7 +474,7 @@ func TestReportLaunch_InterruptFinishesOpenItemsBeforeLaunch(t *testing.T) {
 	})
 
 	cfg := &clientConfig{URL: srv.URL, Project: project, ApiKey: "tok"}
-	_, err := reportLaunch(t.Context(), cfg, reportCmd(file, "launch", false))
+	_, _, err := reportLaunch(t.Context(), cfg, reportCmd(file, "launch", false))
 	require.Error(t, err)
 
 	srv.mu.Lock()

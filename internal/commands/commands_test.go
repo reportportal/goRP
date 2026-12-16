@@ -12,7 +12,16 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/urfave/cli/v3"
+
+	gorppkg "github.com/reportportal/goRP/v5/pkg/gorp"
 )
+
+// TestMain turns the usage analytics off: no test may reach Google Analytics. The tests of the event
+// replace sendLaunchStartEvent.
+func TestMain(m *testing.M) {
+	_ = os.Setenv(gorppkg.AnalyticsDisableEnv, "1")
+	os.Exit(m.Run())
+}
 
 // writeConfigFile writes a clientConfig as JSON to HOME/.gorp in the given home directory.
 func writeConfigFile(t *testing.T, homeDir string, cfg clientConfig) {

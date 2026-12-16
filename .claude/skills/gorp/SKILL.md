@@ -1,5 +1,5 @@
 ---
-name: reportportal
+name: gorp
 description: >-
   Report test results to ReportPortal using the gorp CLI or the pkg/gorp Go
   library. Covers global config/auth, the six atomic report commands

@@ -64,12 +64,12 @@ type Client struct {
 // opts - optional settings, see [Option]
 func NewClient(u *url.URL, clientOption ClientOption, opts ...Option) *Client {
 	o := newClientOptions(opts)
-	httpClient := clientOption()
+	httpClient := o.retry.httpClient(clientOption())
 	return &Client{
 		launchClient: &launchClient{
 			http: o.newResty(httpClient, u.String()),
 		},
-		APIClient: newAPIClient(u, o.retry.httpClient(httpClient), o),
+		APIClient: newAPIClient(u, httpClient, o),
 	}
 }
 

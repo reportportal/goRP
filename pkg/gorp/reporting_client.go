@@ -16,7 +16,8 @@ import (
 type ReportingClient struct {
 	project string
 	http    *resty.Client
-	retry   RetryPolicy
+	// retryStarts is set by WithRetry: starts get a client UUID and may be sent again
+	retryStarts bool
 }
 
 // NewReportingClient creates new instance of ReportingClient
@@ -31,10 +32,19 @@ func NewReportingClient(
 ) *ReportingClient {
 	o := newClientOptions(opts)
 	return &ReportingClient{
-		project: project,
-		http:    o.newResty(clientOption(), host),
-		retry:   o.retry,
+		project:     project,
+		http:        o.newResty(o.retry.httpClient(clientOption()), host),
+		retryStarts: o.retry.enabled(),
 	}
+}
+
+// startRequest prepares a start for retries (see [withStartUUID]); without [WithRetry] it is sent as is.
+func (c *ReportingClient) startRequest(ctx context.Context, body any) (context.Context, any) {
+	if !c.retryStarts {
+		return ctx, body
+	}
+
+	return withStartUUID(ctx, body)
 }
 
 // StartLaunch starts new launch in RP
@@ -58,10 +68,9 @@ func (c *ReportingClient) startLaunch(
 	body interface{},
 ) (*openapi.EntryCreatedAsyncRS, error) {
 	var rs openapi.EntryCreatedAsyncRS
-	body, retryable := c.retry.retryableStart(body)
+	ctx, body = c.startRequest(ctx, body)
 	_, err := c.http.R().
 		SetContext(ctx).
-		SetRetryAllowNonIdempotent(retryable).
 		SetPathParam("project", c.project).
 		SetBody(body).
 		SetResult(&rs).
@@ -203,10 +212,9 @@ func (c *ReportingClient) startTest(
 	body interface{},
 ) (*openapi.EntryCreatedAsyncRS, error) {
 	var rs openapi.EntryCreatedAsyncRS
-	body, retryable := c.retry.retryableStart(body)
+	ctx, body = c.startRequest(ctx, body)
 	_, err := c.http.R().
 		SetContext(ctx).
-		SetRetryAllowNonIdempotent(retryable).
 		SetPathParam("project", c.project).
 		SetBody(body).
 		SetResult(&rs).
@@ -221,10 +229,9 @@ func (c *ReportingClient) startChildTest(
 	body interface{},
 ) (*openapi.EntryCreatedAsyncRS, error) {
 	var rs openapi.EntryCreatedAsyncRS
-	body, retryable := c.retry.retryableStart(body)
+	ctx, body = c.startRequest(ctx, body)
 	_, err := c.http.R().
 		SetContext(ctx).
-		SetRetryAllowNonIdempotent(retryable).
 		SetPathParams(map[string]string{
 			"project": c.project,
 			"itemId":  parent,

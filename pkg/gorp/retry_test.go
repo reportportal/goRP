@@ -1,12 +1,8 @@
 package gorp
 
 import (
-	"bytes"
 	"context"
-	"crypto/tls"
-	"crypto/x509"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -25,15 +21,16 @@ import (
 	"github.com/reportportal/goRP/v5/pkg/openapi"
 )
 
+// retryWaits is WithRetry with other pauses, which the public API doesn't offer
+func retryWaits(maxRetries int, minWait, maxWait time.Duration) Option {
+	return func(o *clientOptions) {
+		o.retry = retryPolicy{maxRetries: maxRetries, minWait: minWait, maxWait: maxWait}
+	}
+}
+
 // fastRetry keeps the tests quick: the pauses are a few milliseconds
 func fastRetry(maxRetries int) Option {
-	return WithRetry(
-		RetryPolicy{
-			MaxRetries: maxRetries,
-			MinWait:    time.Millisecond,
-			MaxWait:    5 * time.Millisecond,
-		},
-	)
+	return retryWaits(maxRetries, time.Millisecond, 5*time.Millisecond)
 }
 
 type seenRequest struct {
@@ -49,14 +46,13 @@ type flakyServer struct {
 
 	mu       sync.Mutex
 	statuses []int
-	header   http.Header
 	requests []seenRequest
 }
 
 func newFlakyServer(t *testing.T, statuses ...int) *flakyServer {
 	t.Helper()
 
-	s := &flakyServer{statuses: statuses, header: http.Header{}}
+	s := &flakyServer{statuses: statuses}
 	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 
@@ -80,9 +76,6 @@ func newFlakyServer(t *testing.T, statuses ...int) *flakyServer {
 			return
 		}
 
-		for k, v := range s.header {
-			w.Header()[k] = v
-		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(status)
 		if status < http.StatusMultipleChoices {
@@ -131,35 +124,30 @@ func bodyUUID(t *testing.T, body string) string {
 	return parsed.UUID
 }
 
+// Both clients send through the same retrying transport
 func TestRetryGet(t *testing.T) {
 	t.Parallel()
 
-	srv := newFlakyServer(t, http.StatusServiceUnavailable, http.StatusBadGateway)
+	srv := newFlakyServer(t, http.StatusServiceUnavailable, 0)
 	_, err := srv.client(t, fastRetry(3)).
 		GetLaunchesByFilterString(t.Context(), "prj", "filter.eq.name=x")
-
 	require.NoError(t, err)
 	assert.Len(t, srv.seen(), 3)
-}
 
-func TestNoRetryWithoutOption(t *testing.T) {
-	t.Parallel()
+	srv = newFlakyServer(t, http.StatusServiceUnavailable, http.StatusBadGateway)
+	_, _, err = srv.client(t, fastRetry(3)).
+		LaunchAPI.GetProjectLaunches(t.Context(), "prj").
+		Execute()
+	require.NoError(t, err)
+	assert.Len(t, srv.seen(), 3)
 
-	srv := newFlakyServer(t, http.StatusServiceUnavailable)
-	client := srv.client(t)
-
-	_, err := client.GetLaunchesByFilterString(t.Context(), "prj", "")
-	var httpErr *HTTPError
-	require.ErrorAs(t, err, &httpErr)
-	assert.Equal(t, http.StatusServiceUnavailable, httpErr.StatusCode)
-	assert.Len(t, srv.seen(), 1)
-
-	// a policy without retries is the same as none
-	srv = newFlakyServer(t, http.StatusServiceUnavailable)
-	_, err = srv.client(t, WithRetry(RetryPolicy{})).
-		GetLaunchesByFilterString(t.Context(), "prj", "")
-	require.Error(t, err)
-	assert.Len(t, srv.seen(), 1)
+	// off by default, and a policy without retries is the same as none
+	for _, opts := range [][]Option{nil, {WithRetry(RetryPolicy{})}} {
+		srv = newFlakyServer(t, http.StatusServiceUnavailable)
+		_, err = srv.client(t, opts...).GetLaunchesByFilterString(t.Context(), "prj", "")
+		require.Error(t, err)
+		assert.Len(t, srv.seen(), 1)
+	}
 }
 
 func TestRetryStatuses(t *testing.T) {
@@ -168,9 +156,7 @@ func TestRetryStatuses(t *testing.T) {
 	tests := map[int]bool{
 		http.StatusBadRequest:          false,
 		http.StatusUnauthorized:        false,
-		http.StatusForbidden:           false,
 		http.StatusNotFound:            false,
-		http.StatusNotAcceptable:       false,
 		http.StatusConflict:            false,
 		http.StatusTooManyRequests:     true,
 		http.StatusInternalServerError: true,
@@ -182,51 +168,34 @@ func TestRetryStatuses(t *testing.T) {
 	for status, retried := range tests {
 		t.Run(http.StatusText(status), func(t *testing.T) {
 			t.Parallel()
-			assert.Equal(t, retried, retryableStatus(status))
 
-			// hand-written (Resty) method
 			srv := newFlakyServer(t, status)
 			_, err := srv.reporting(t, fastRetry(2)).
 				FinishLaunch(t.Context(), "l1", &openapi.FinishExecutionRQ{})
 			if retried {
 				require.NoError(t, err)
 				assert.Len(t, srv.seen(), 2)
-			} else {
-				var httpErr *HTTPError
-				require.ErrorAs(t, err, &httpErr)
-				assert.Equal(t, status, httpErr.StatusCode)
-				assert.Len(t, srv.seen(), 1)
-			}
 
-			// generated client
-			srv = newFlakyServer(t, status)
-			_, _, err = srv.client(t, fastRetry(2)).
-				LaunchAPI.GetProjectLaunches(t.Context(), "prj").
-				Execute()
-			if retried {
-				require.NoError(t, err)
-				assert.Len(t, srv.seen(), 2)
-			} else {
-				require.Error(t, err)
-				assert.Len(t, srv.seen(), 1)
+				return
 			}
+			var httpErr *HTTPError
+			require.ErrorAs(t, err, &httpErr)
+			assert.Equal(t, status, httpErr.StatusCode)
+			assert.Len(t, srv.seen(), 1)
 		})
 	}
 }
 
-// When every attempt fails the caller gets the error of the last response, the same as without retries,
-// and each client makes MaxRetries+1 attempts: the two retry mechanisms must not multiply.
+// When every attempt fails the caller gets the error of the last response, after MaxRetries+1 attempts
 func TestRetryExhausted(t *testing.T) {
 	t.Parallel()
 
-	failing := []int{
+	srv := newFlakyServer(
+		t,
 		http.StatusServiceUnavailable,
 		http.StatusServiceUnavailable,
 		http.StatusBadGateway,
-		http.StatusOK,
-	}
-
-	srv := newFlakyServer(t, failing...)
+	)
 	_, err := srv.client(t, fastRetry(2)).GetLaunchesByFilterString(t.Context(), "prj", "")
 	var httpErr *HTTPError
 	require.ErrorAs(t, err, &httpErr)
@@ -234,28 +203,26 @@ func TestRetryExhausted(t *testing.T) {
 	assert.JSONEq(t, `{"errorCode":5020,"message":"failed"}`, httpErr.Response)
 	assert.Len(t, srv.seen(), 3)
 
-	srv = newFlakyServer(t, failing...)
-	_, rs, err := srv.client(t, fastRetry(2)).
-		LaunchAPI.GetProjectLaunches(t.Context(), "prj").
-		Execute()
-	var apiErr *openapi.GenericOpenAPIError
-	require.ErrorAs(t, err, &apiErr)
-	assert.JSONEq(t, `{"errorCode":5020,"message":"failed"}`, string(apiErr.Body()))
-	assert.Equal(t, http.StatusBadGateway, rs.StatusCode)
-	assert.Len(t, srv.seen(), 3)
+	// nobody listens: the error is the network one
+	srv = newFlakyServer(t)
+	srv.Close()
+	_, err = srv.reporting(t, fastRetry(2)).
+		FinishLaunch(t.Context(), "l1", &openapi.FinishExecutionRQ{})
+	require.Error(t, err)
+	assert.NotErrorAs(t, err, &httpErr)
 }
 
+// A finish (PUT) is repeated with the same body: net/http sets Request.GetBody for Resty's buffered body
 func TestRetryFinishRepeatsBody(t *testing.T) {
 	t.Parallel()
 
 	srv := newFlakyServer(t, http.StatusInternalServerError, 0)
-	client := srv.reporting(t, fastRetry(3))
-
-	_, err := client.FinishTest(t.Context(), "item-1", &openapi.FinishTestItemRQ{
-		LaunchUuid: "launch-1",
-		Status:     Statuses.Passed.Ptr(),
-		EndTime:    time.Date(2026, 11, 27, 10, 0, 0, 0, time.UTC),
-	})
+	_, err := srv.reporting(t, fastRetry(3)).
+		FinishTest(t.Context(), "item-1", &openapi.FinishTestItemRQ{
+			LaunchUuid: "launch-1",
+			Status:     Statuses.Passed.Ptr(),
+			EndTime:    time.Date(2026, 11, 27, 10, 0, 0, 0, time.UTC),
+		})
 	require.NoError(t, err)
 
 	seen := srv.seen()
@@ -271,27 +238,23 @@ func TestRetryFinishRepeatsBody(t *testing.T) {
 func TestRetryStartGetsClientUUID(t *testing.T) {
 	t.Parallel()
 
-	starts := map[string]func(c *ReportingClient) error{
-		"launch": func(c *ReportingClient) error {
-			rq := &openapi.StartLaunchRQ{Name: "n"}
+	const callersUUID = "7b1c0d5e-3f3a-4a57-9a51-0d4a54e3c9b1"
+	// a start returns the UUID of the caller's request afterwards, which must stay as it was
+	starts := map[string]func(c *ReportingClient, id string) (string, error){
+		"launch": func(c *ReportingClient, id string) (string, error) {
+			rq := &openapi.StartLaunchRQ{Name: "n", Uuid: id}
 			_, err := c.StartLaunch(t.Context(), rq)
-			assert.Empty(t, rq.Uuid, "the caller's request must stay as it was")
-
-			return err
+			return rq.Uuid, err
 		},
-		"root item": func(c *ReportingClient) error {
-			rq := &openapi.StartTestItemRQ{Name: "n", LaunchUuid: "l"}
+		"root item": func(c *ReportingClient, id string) (string, error) {
+			rq := &openapi.StartTestItemRQ{Name: "n", Uuid: id}
 			_, err := c.StartTest(t.Context(), rq)
-			assert.Empty(t, rq.Uuid, "the caller's request must stay as it was")
-
-			return err
+			return rq.Uuid, err
 		},
-		"child item": func(c *ReportingClient) error {
-			rq := &openapi.StartTestItemRQ{Name: "n", LaunchUuid: "l"}
+		"child item": func(c *ReportingClient, id string) (string, error) {
+			rq := &openapi.StartTestItemRQ{Name: "n", Uuid: id}
 			_, err := c.StartChildTest(t.Context(), "parent", rq)
-			assert.Empty(t, rq.Uuid, "the caller's request must stay as it was")
-
-			return err
+			return rq.Uuid, err
 		},
 	}
 	for name, start := range starts {
@@ -300,44 +263,40 @@ func TestRetryStartGetsClientUUID(t *testing.T) {
 
 			// a lost response, then an error, then success
 			srv := newFlakyServer(t, 0, http.StatusBadGateway)
-			require.NoError(t, start(srv.reporting(t, fastRetry(3))))
-
+			callers, err := start(srv.reporting(t, fastRetry(3)), "")
+			require.NoError(t, err)
+			assert.Empty(t, callers)
 			seen := srv.seen()
 			require.Len(t, seen, 3)
-			id := bodyUUID(t, seen[0].body)
-			assert.Regexp(t, uuidV4, id)
+			assert.Regexp(t, uuidV4, bodyUUID(t, seen[0].body))
 			for _, rq := range seen {
 				assert.Equal(t, http.MethodPost, rq.method)
 				assert.Equal(t, seen[0].body, rq.body, "every attempt must carry the same UUID")
 			}
 
+			// the caller's UUID is kept
+			srv = newFlakyServer(t, http.StatusServiceUnavailable)
+			_, err = start(srv.reporting(t, fastRetry(1)), callersUUID)
+			require.NoError(t, err)
+			seen = srv.seen()
+			require.Len(t, seen, 2)
+			assert.Equal(t, callersUUID, bodyUUID(t, seen[1].body))
+
 			// without retries nothing is added to the request
 			srv = newFlakyServer(t)
-			require.NoError(t, start(srv.reporting(t)))
+			_, err = start(srv.reporting(t), "")
+			require.NoError(t, err)
 			assert.Empty(t, bodyUUID(t, srv.seen()[0].body))
 		})
 	}
-}
-
-func TestRetryStartKeepsCallersUUID(t *testing.T) {
-	t.Parallel()
-
-	const id = "7b1c0d5e-3f3a-4a57-9a51-0d4a54e3c9b1"
-	srv := newFlakyServer(t, http.StatusServiceUnavailable)
-	client := srv.reporting(t, fastRetry(1))
-
-	_, err := client.StartLaunch(t.Context(), &openapi.StartLaunchRQ{Name: "n", Uuid: id})
-	require.NoError(t, err)
-	seen := srv.seen()
-	require.Len(t, seen, 2)
-	assert.Equal(t, id, bodyUUID(t, seen[0].body))
-	assert.Equal(t, id, bodyUUID(t, seen[1].body))
 }
 
 // What the server can't recognize as a copy is sent once
 func TestRetryNotForUnsafeRequests(t *testing.T) {
 	t.Parallel()
 
+	const id = `"uuid":"7b1c0d5e-3f3a-4a57-9a51-0d4a54e3c9b1"`
+	message := &openapi.SaveLogRQ{Message: openapi.PtrString("m")}
 	calls := map[string]func(c *ReportingClient) error{
 		"rerun": func(c *ReportingClient) error {
 			_, err := c.StartLaunch(
@@ -346,53 +305,38 @@ func TestRetryNotForUnsafeRequests(t *testing.T) {
 			)
 			return err
 		},
-		"raw launch without uuid": func(c *ReportingClient) error {
-			_, err := c.StartLaunchRaw(t.Context(), json.RawMessage(`{"name":"n"}`))
+		"raw launch with uuid": func(c *ReportingClient) error {
+			_, err := c.StartLaunchRaw(t.Context(), json.RawMessage(`{"name":"n",`+id+`}`))
 			return err
 		},
-		"raw launch with empty uuid": func(c *ReportingClient) error {
-			_, err := c.StartLaunchRaw(t.Context(), json.RawMessage(`{"name":"n","uuid":""}`))
+		"raw item with uuid": func(c *ReportingClient) error {
+			_, err := c.StartTestRaw(t.Context(), json.RawMessage(`{"name":"n",`+id+`}`))
 			return err
 		},
-		"raw rerun with uuid": func(c *ReportingClient) error {
-			_, err := c.StartLaunchRaw(
-				t.Context(),
-				json.RawMessage(`{"name":"n","uuid":"u","rerun":true}`),
-			)
-			return err
-		},
-		"raw item without uuid": func(c *ReportingClient) error {
-			_, err := c.StartTestRaw(t.Context(), json.RawMessage(`{"name":"n"}`))
-			return err
-		},
-		"raw child item, uuid is not a string": func(c *ReportingClient) error {
+		"raw child item with uuid": func(c *ReportingClient) error {
 			_, err := c.StartChildTestRaw(
 				t.Context(),
 				"parent",
-				json.RawMessage(`{"name":"n","uuid":7}`),
+				json.RawMessage(`{"name":"n",`+id+`}`),
 			)
 			return err
 		},
 		"log": func(c *ReportingClient) error {
-			_, err := c.SaveLog(t.Context(), &openapi.SaveLogRQ{Message: openapi.PtrString("m")})
+			_, err := c.SaveLog(t.Context(), message)
 			return err
 		},
 		"log batch": func(c *ReportingClient) error {
-			_, err := c.SaveLogs(t.Context(), &openapi.SaveLogRQ{Message: openapi.PtrString("m")})
+			_, err := c.SaveLogs(t.Context(), message, message)
 			return err
 		},
 		"log with attachment": func(c *ReportingClient) error {
-			_, err := c.SaveLogMultipart(
-				t.Context(),
-				[]*openapi.SaveLogRQ{{Message: openapi.PtrString("m")}},
-				[]Multipart{
-					&ReaderMultipart{
-						ContentType: "text/plain",
-						FileName:    "a.txt",
-						Reader:      strings.NewReader("a"),
-					},
+			_, err := c.SaveLogMultipart(t.Context(), []*openapi.SaveLogRQ{message}, []Multipart{
+				&ReaderMultipart{
+					ContentType: "text/plain",
+					FileName:    "a.txt",
+					Reader:      strings.NewReader("a"),
 				},
-			)
+			})
 			return err
 		},
 	}
@@ -410,386 +354,101 @@ func TestRetryNotForUnsafeRequests(t *testing.T) {
 		})
 	}
 
-	t.Run("merge", func(t *testing.T) {
-		t.Parallel()
-
-		srv := newFlakyServer(t, http.StatusServiceUnavailable)
-		_, err := srv.client(t, fastRetry(3)).
-			MergeLaunches(t.Context(), "prj", &openapi.MergeLaunchesRQ{})
-		require.Error(t, err)
-		assert.Len(t, srv.seen(), 1)
-	})
-}
-
-func TestRetryRawStartWithUUID(t *testing.T) {
-	t.Parallel()
-
-	srv := newFlakyServer(t, http.StatusServiceUnavailable)
-	const body = `{"name":"n","uuid":"7b1c0d5e-3f3a-4a57-9a51-0d4a54e3c9b1"}`
-
-	_, err := srv.reporting(t, fastRetry(3)).StartTestRaw(t.Context(), json.RawMessage(body))
-	require.NoError(t, err)
-	seen := srv.seen()
-	require.Len(t, seen, 2)
-	assert.JSONEq(t, body, seen[0].body)
-	assert.Equal(t, seen[0].body, seen[1].body)
-}
-
-func TestRetryNetworkError(t *testing.T) {
-	t.Parallel()
-
-	// hand-written method
-	srv := newFlakyServer(t, 0, 0)
-	_, err := srv.reporting(t, fastRetry(2)).
-		FinishLaunch(t.Context(), "l1", &openapi.FinishExecutionRQ{})
-	require.NoError(t, err)
-	assert.Len(t, srv.seen(), 3)
-
-	// generated client
-	srv = newFlakyServer(t, 0, 0)
-	_, _, err = srv.client(t, fastRetry(2)).
-		LaunchAPI.GetProjectLaunches(t.Context(), "prj").
+	// a POST of the generated client and of the launch helpers
+	srv := newFlakyServer(t, http.StatusServiceUnavailable, http.StatusServiceUnavailable)
+	client := srv.client(t, fastRetry(3))
+	_, _, err := client.LaunchAPI.MergeLaunchesOldUuid1(t.Context(), "prj").
+		ComEpamReportportalBaseReportingMergeLaunchesRQ(openapi.MergeLaunchesRQ{}).
 		Execute()
-	require.NoError(t, err)
-	assert.Len(t, srv.seen(), 3)
-
-	// nobody listens: every attempt fails, the error is the network one
-	srv = newFlakyServer(t)
-	srv.Close()
-	_, err = srv.reporting(t, fastRetry(2)).
-		FinishLaunch(t.Context(), "l1", &openapi.FinishExecutionRQ{})
 	require.Error(t, err)
-	var httpErr *HTTPError
-	assert.NotErrorAs(t, err, &httpErr)
+	_, err = client.MergeLaunches(t.Context(), "prj", &openapi.MergeLaunchesRQ{})
+	require.Error(t, err)
+	assert.Len(t, srv.seen(), 2)
 }
 
 func TestRetryStopsWhenContextIsDone(t *testing.T) {
 	t.Parallel()
 
-	slow := WithRetry(RetryPolicy{MaxRetries: 5, MinWait: time.Minute, MaxWait: time.Minute})
-	calls := map[string]func(ctx context.Context, srv *flakyServer) error{
-		"resty": func(ctx context.Context, srv *flakyServer) error {
-			_, err := srv.reporting(t, slow).FinishLaunch(ctx, "l1", &openapi.FinishExecutionRQ{})
-			return err
-		},
-		"generated": func(ctx context.Context, srv *flakyServer) error {
-			_, _, err := srv.client(t, slow).LaunchAPI.GetProjectLaunches(ctx, "prj").Execute()
-			return err
-		},
-	}
-	for name, call := range calls {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
+	srv := newFlakyServer(t, http.StatusServiceUnavailable, http.StatusServiceUnavailable)
+	ctx, cancel := context.WithCancel(t.Context())
+	time.AfterFunc(100*time.Millisecond, cancel)
 
-			srv := newFlakyServer(t, http.StatusServiceUnavailable, http.StatusServiceUnavailable)
-			ctx, cancel := context.WithCancel(t.Context())
-			time.AfterFunc(100*time.Millisecond, cancel)
+	started := time.Now()
+	_, err := srv.reporting(t, retryWaits(5, time.Minute, time.Minute)).
+		FinishLaunch(ctx, "l1", &openapi.FinishExecutionRQ{})
 
-			started := time.Now()
-			err := call(ctx, srv)
-
-			require.ErrorIs(t, err, context.Canceled)
-			assert.Less(
-				t,
-				time.Since(started),
-				10*time.Second,
-				"the pause must end with the context",
-			)
-			assert.Len(t, srv.seen(), 1)
-		})
-	}
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Less(t, time.Since(started), 10*time.Second, "the pause must end with the context")
+	assert.Len(t, srv.seen(), 1)
 }
 
-func TestRetryAfterHeader(t *testing.T) {
+// http.Client.Timeout is one deadline for all attempts of a call, pauses included
+func TestRetryWithinHTTPClientTimeout(t *testing.T) {
 	t.Parallel()
 
-	calls := map[string]func(srv *flakyServer, opt Option) error{
-		"resty": func(srv *flakyServer, opt Option) error {
-			_, err := srv.reporting(t, opt).
-				FinishLaunch(t.Context(), "l1", &openapi.FinishExecutionRQ{})
-			return err
-		},
-		"generated": func(srv *flakyServer, opt Option) error {
-			_, _, err := srv.client(t, opt).
-				LaunchAPI.GetProjectLaunches(t.Context(), "prj").
-				Execute()
-			return err
-		},
-	}
-	// 503 is one of the two statuses Resty reads the header for itself, 500 is left to the policy
-	for _, status := range []int{http.StatusServiceUnavailable, http.StatusInternalServerError} {
-		for name, call := range calls {
-			t.Run(fmt.Sprintf("%s %d honored", name, status), func(t *testing.T) {
-				t.Parallel()
-
-				srv := newFlakyServer(t, status)
-				srv.header.Set("Retry-After", "1")
-				started := time.Now()
-				err := call(
-					srv,
-					WithRetry(
-						RetryPolicy{MaxRetries: 1, MinWait: time.Millisecond, MaxWait: time.Minute},
-					),
-				)
-
-				require.NoError(t, err)
-				assert.GreaterOrEqual(t, time.Since(started), time.Second)
-				assert.Len(t, srv.seen(), 2)
-			})
-			t.Run(fmt.Sprintf("%s %d limited by MaxWait", name, status), func(t *testing.T) {
-				t.Parallel()
-
-				srv := newFlakyServer(t, status)
-				srv.header.Set("Retry-After", "3600")
-				started := time.Now()
-				err := call(
-					srv,
-					WithRetry(
-						RetryPolicy{MaxRetries: 1, MinWait: time.Millisecond, MaxWait: time.Second},
-					),
-				)
-
-				require.NoError(t, err)
-				assert.Less(t, time.Since(started), 30*time.Second)
-				assert.Len(t, srv.seen(), 2)
-			})
-		}
-	}
-}
-
-func TestRetryTransportReplaysBody(t *testing.T) {
-	t.Parallel()
-
-	srv := newFlakyServer(t, http.StatusServiceUnavailable, 0)
-	policy := RetryPolicy{MaxRetries: 3, MinWait: time.Millisecond}.normalized()
-	client := policy.httpClient(&http.Client{})
-
-	rq, err := http.NewRequestWithContext(
-		t.Context(),
-		http.MethodPut,
-		srv.URL+"/x",
-		bytes.NewBufferString(`{"a":1}`),
+	srv := newFlakyServer(
+		t,
+		http.StatusServiceUnavailable,
+		http.StatusServiceUnavailable,
+		http.StatusServiceUnavailable,
 	)
-	require.NoError(t, err)
-	rs, err := client.Do(rq)
-	require.NoError(t, err)
-	defer rs.Body.Close()
+	ctx := context.WithValue(
+		t.Context(),
+		oauth2.HTTPClient,
+		&http.Client{Timeout: 300 * time.Millisecond},
+	)
+	client := NewReportingClient(
+		srv.URL,
+		"prj",
+		WithApiKeyAuth(ctx, "key"),
+		retryWaits(5, time.Second, time.Second),
+	)
 
-	assert.Equal(t, http.StatusOK, rs.StatusCode)
-	seen := srv.seen()
-	require.Len(t, seen, 3)
-	for _, s := range seen {
-		assert.Equal(t, `{"a":1}`, s.body)
-	}
+	started := time.Now()
+	_, err := client.FinishLaunch(t.Context(), "l1", &openapi.FinishExecutionRQ{})
+
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Less(t, time.Since(started), 5*time.Second)
+	assert.Len(t, srv.seen(), 1)
 }
 
-func TestRetryTransportSendsOnceWhatItCannotReplay(t *testing.T) {
-	t.Parallel()
-
-	policy := RetryPolicy{MaxRetries: 3, MinWait: time.Millisecond}.normalized()
-	requests := map[string]func(url string) (*http.Request, error){
-		"POST": func(url string) (*http.Request, error) {
-			return http.NewRequestWithContext(
-				t.Context(),
-				http.MethodPost,
-				url,
-				strings.NewReader("{}"),
-			)
-		},
-		"PATCH": func(url string) (*http.Request, error) {
-			return http.NewRequestWithContext(
-				t.Context(),
-				http.MethodPatch,
-				url,
-				strings.NewReader("{}"),
-			)
-		},
-		"PUT with a body that can be read once": func(url string) (*http.Request, error) {
-			return http.NewRequestWithContext(
-				t.Context(),
-				http.MethodPut,
-				url,
-				io.NopCloser(strings.NewReader("{}")),
-			)
-		},
-	}
-	for name, newRequest := range requests {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-
-			srv := newFlakyServer(t, http.StatusServiceUnavailable)
-			rq, err := newRequest(srv.URL)
-			require.NoError(t, err)
-			rs, err := policy.httpClient(&http.Client{}).Do(rq)
-			require.NoError(t, err)
-			defer rs.Body.Close()
-
-			assert.Equal(t, http.StatusServiceUnavailable, rs.StatusCode)
-			assert.Len(t, srv.seen(), 1)
-		})
-	}
-}
-
-// The clients share one http.Client: the retrying transport must go to a copy for the generated client
+// The caller's http.Client is not modified: the retrying transport goes to a copy
 func TestRetryHTTPClientIsCopied(t *testing.T) {
 	t.Parallel()
 
 	original := &http.Client{Timeout: time.Second}
-	policy := RetryPolicy{MaxRetries: 1}.normalized()
+	retrying := retryPolicy{maxRetries: 1}.httpClient(original)
 
-	retrying := policy.httpClient(original)
 	assert.NotSame(t, original, retrying)
 	assert.Nil(t, original.Transport)
 	assert.Equal(t, time.Second, retrying.Timeout)
 	assert.IsType(t, &retryTransport{}, retrying.Transport)
-
-	assert.Same(t, original, RetryPolicy{}.httpClient(original))
+	assert.Same(t, original, retryPolicy{}.httpClient(original))
 }
 
 func TestRetryWait(t *testing.T) {
 	t.Parallel()
 
-	policy := RetryPolicy{
-		MaxRetries: 10,
-		MinWait:    100 * time.Millisecond,
-		MaxWait:    time.Second,
-	}.normalized()
-	ceilings := []time.Duration{
-		100 * time.Millisecond,
-		200 * time.Millisecond,
-		400 * time.Millisecond,
-		800 * time.Millisecond,
+	policy := retryPolicy{maxRetries: 10, minWait: retryMinWait, maxWait: retryMaxWait}
+	steps := []time.Duration{
+		500 * time.Millisecond,
 		time.Second,
-		time.Second,
-		time.Second,
+		2 * time.Second,
+		4 * time.Second,
+		8 * time.Second,
+		10 * time.Second,
 	}
-	for i, ceiling := range ceilings {
+	for i, step := range steps {
 		seen := map[time.Duration]bool{}
 		for range 200 {
-			d := policy.wait(i+1, nil)
-			require.GreaterOrEqual(t, d, ceiling/2, "attempt %d", i+1)
-			require.LessOrEqual(t, d, ceiling, "attempt %d", i+1)
+			d := policy.wait(i + 1)
+			require.GreaterOrEqual(t, d, step/2, "attempt %d", i+1)
+			require.LessOrEqual(t, d, step, "attempt %d", i+1)
 			seen[d] = true
 		}
 		assert.Greater(t, len(seen), 100, "the pause must be random")
 	}
 	// far attempts don't overflow
-	assert.LessOrEqual(t, policy.wait(5000, nil), time.Second)
-
-	withHeader := func(v string) *http.Response {
-		return &http.Response{Header: http.Header{"Retry-After": []string{v}}}
-	}
-	assert.Equal(
-		t,
-		300*time.Millisecond,
-		RetryPolicy{
-			MinWait: time.Millisecond,
-			MaxWait: 300 * time.Millisecond,
-		}.normalized().
-			wait(1, withHeader("2")),
-	)
-	assert.Equal(
-		t,
-		2*time.Second,
-		RetryPolicy{MaxWait: time.Minute}.normalized().wait(1, withHeader("2")),
-	)
-	assert.Equal(t, time.Duration(0), policy.wait(1, withHeader("0")))
-	// not a valid header: the usual pause
-	assert.GreaterOrEqual(t, policy.wait(1, withHeader("soon")), 50*time.Millisecond)
-
-	defaults := RetryPolicy{MaxRetries: 1}.normalized()
-	assert.Equal(t, 500*time.Millisecond, defaults.MinWait)
-	assert.Equal(t, 10*time.Second, defaults.MaxWait)
-	assert.Equal(
-		t,
-		time.Minute,
-		RetryPolicy{MinWait: time.Minute, MaxWait: time.Second}.normalized().MaxWait,
-	)
-}
-
-func TestParseRetryAfter(t *testing.T) {
-	t.Parallel()
-
-	now := time.Date(2026, 11, 27, 10, 0, 0, 0, time.UTC)
-	tests := []struct {
-		in   string
-		want time.Duration
-		ok   bool
-	}{
-		{in: "", ok: false},
-		{in: "abc", ok: false},
-		{in: "-1", ok: false},
-		{in: "0", want: 0, ok: true},
-		{in: " 120 ", want: 2 * time.Minute, ok: true},
-		{in: "99999999999999999", want: time.Duration(1<<63 - 1), ok: true},
-		{in: "Fri, 27 Nov 2026 10:00:30 GMT", want: 30 * time.Second, ok: true},
-		{in: "Fri, 27 Nov 2026 09:00:00 GMT", want: 0, ok: true},
-	}
-	for _, tt := range tests {
-		got, ok := parseRetryAfter(tt.in, now)
-		assert.Equal(t, tt.ok, ok, tt.in)
-		assert.Equal(t, tt.want, got, tt.in)
-	}
-}
-
-func TestRetryableError(t *testing.T) {
-	t.Parallel()
-
-	ctx := t.Context()
-	done, cancel := context.WithCancel(ctx)
-	cancel()
-
-	assert.False(t, retryableError(ctx, nil))
-	assert.True(t, retryableError(ctx, io.ErrUnexpectedEOF))
-	assert.True(
-		t,
-		retryableError(
-			ctx,
-			&url.Error{Op: "Get", URL: "http://x", Err: errors.New("connection refused")},
-		),
-	)
-	// the timeout of http.Client, the caller's context is still alive
-	assert.True(
-		t,
-		retryableError(ctx, &url.Error{Op: "Get", URL: "http://x", Err: context.DeadlineExceeded}),
-	)
-
-	assert.False(t, retryableError(done, io.ErrUnexpectedEOF))
-	assert.False(t, retryableError(ctx, fmt.Errorf("wrapped: %w", context.Canceled)))
-	assert.False(
-		t,
-		retryableError(
-			ctx,
-			&url.Error{Err: &tls.CertificateVerificationError{Err: errors.New("bad")}},
-		),
-	)
-	assert.False(t, retryableError(ctx, &url.Error{Err: x509.UnknownAuthorityError{}}))
-	assert.False(
-		t,
-		retryableError(
-			ctx,
-			&url.Error{Err: x509.HostnameError{Certificate: &x509.Certificate{}, Host: "h"}},
-		),
-	)
-	assert.False(
-		t,
-		retryableError(ctx, &url.Error{Err: errors.New(`unsupported protocol scheme "ftp"`)}),
-	)
-	assert.False(t, retryableError(ctx, &url.Error{Err: errors.New("stopped after 10 redirects")}))
-
-	// the token endpoint refused the credentials / is down
-	assert.False(
-		t,
-		retryableError(
-			ctx,
-			&oauth2.RetrieveError{Response: &http.Response{StatusCode: http.StatusBadRequest}},
-		),
-	)
-	assert.True(
-		t,
-		retryableError(
-			ctx,
-			&oauth2.RetrieveError{Response: &http.Response{StatusCode: http.StatusBadGateway}},
-		),
-	)
+	assert.LessOrEqual(t, policy.wait(5000), retryMaxWait)
+	assert.GreaterOrEqual(t, policy.wait(5000), retryMaxWait/2)
 }

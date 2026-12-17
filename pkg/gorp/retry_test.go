@@ -452,3 +452,73 @@ func TestRetryWait(t *testing.T) {
 	assert.LessOrEqual(t, policy.wait(5000), retryMaxWait)
 	assert.GreaterOrEqual(t, policy.wait(5000), retryMaxWait/2)
 }
+
+// A rejected token request is not sent again: wrong credentials stay wrong, and repeating them may lock
+// the account. A token request that meets a 503 is retried like any other request.
+func TestRetryTokenRequest(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name     string
+		statuses []int
+		wantErr  bool
+		want     int
+	}{
+		{name: "rejected credentials", statuses: []int{http.StatusUnauthorized}, wantErr: true, want: 1},
+		{name: "unavailable token endpoint", statuses: []int{http.StatusServiceUnavailable}, want: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var mu sync.Mutex
+			tokenCalls := 0
+			srv := httptest.NewServer(
+				http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == "/uat/sso/oauth/token" {
+						mu.Lock()
+						n := tokenCalls
+						tokenCalls++
+						mu.Unlock()
+						if n < len(tc.statuses) {
+							w.WriteHeader(tc.statuses[n])
+							return
+						}
+						w.Header().Set("Content-Type", "application/json")
+						w.Write(
+							[]byte(`{"access_token":"t","token_type":"bearer","expires_in":3600}`),
+						)
+						return
+					}
+					w.Header().Set("Content-Type", "application/json")
+					w.Write([]byte(`{"content":[],"page":{}}`))
+				}),
+			)
+			t.Cleanup(srv.Close)
+			u, err := url.Parse(srv.URL)
+			require.NoError(t, err)
+
+			config := &oauth2.Config{
+				ClientID: "ui",
+				// one style, else the oauth2 package itself tries both after a rejection
+				Endpoint: oauth2.Endpoint{
+					TokenURL:  srv.URL + "/uat/sso/oauth/token",
+					AuthStyle: oauth2.AuthStyleInHeader,
+				},
+			}
+			_, err = NewClient(
+				u,
+				WithPasswordOwnerGrantAuth(t.Context(), config, "user", "pw"),
+				fastRetry(2),
+			).
+				GetLaunchesByFilterString(t.Context(), "prj", "")
+			if tc.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			assert.Equal(t, tc.want, tokenCalls)
+		})
+	}
+}

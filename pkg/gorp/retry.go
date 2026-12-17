@@ -28,7 +28,7 @@ type RetryPolicy struct {
 
 // WithRetry makes the client repeat a request that failed for a reason that may pass:
 //
-//   - a network error: the connection was refused or reset, or timed out;
+//   - a network error: the connection was refused or reset;
 //   - HTTP 5xx, except 501 Not Implemented;
 //   - HTTP 429 Too Many Requests.
 //
@@ -96,9 +96,17 @@ func retryableStatus(code int) bool {
 		(code >= http.StatusInternalServerError && code != http.StatusNotImplemented)
 }
 
-// retryableError reports whether an error of sending a request (no response) may pass.
+// retryableError reports whether an error of sending a request (no response) may pass. A rejected token
+// request (password grant) comes as an [*HTTPError] from the OAuth2 transport: it is judged by its status
+// like any response, so wrong credentials are not sent again.
 func retryableError(ctx context.Context, err error) bool {
-	return err != nil && ctx.Err() == nil
+	if err == nil || ctx.Err() != nil {
+		return false
+	}
+	if httpErr, ok := errors.AsType[*HTTPError](err); ok {
+		return retryableStatus(httpErr.StatusCode)
+	}
+	return true
 }
 
 // replayableStartKey marks the context of a start request that carries a client UUID, see [withStartUUID].

@@ -45,12 +45,22 @@ import (
 // its response is not decodable.
 type (
 	testItem struct {
-		ID      int64  `json:"id"`
-		Name    string `json:"name"`
-		Type    string `json:"type"`
-		Status  string `json:"status"`
-		CodeRef string `json:"codeRef"`
-		Parent  int64  `json:"parent"`
+		ID         int64  `json:"id"`
+		Name       string `json:"name"`
+		Type       string `json:"type"`
+		Status     string `json:"status"`
+		CodeRef    string `json:"codeRef"`
+		Parent     int64  `json:"parent"`
+		TestCaseID string `json:"testCaseId"`
+		Parameters []struct {
+			Key   string `json:"key"`
+			Value string `json:"value"`
+		} `json:"parameters"`
+		// Retries are the earlier runs of the item; they are not listed as items themselves
+		Retries []struct {
+			ID     int64  `json:"id"`
+			Status string `json:"status"`
+		} `json:"retries"`
 	}
 	logEntry struct {
 		Message       string          `json:"message"`
@@ -447,6 +457,38 @@ func (e *env) items(t *testing.T, launchID int64, want int) map[string]*testItem
 		}
 		assert.Len(c, byName, want)
 	}, eventuallyTimeout, eventuallyTick, "expected %d test items in launch %d", want, launchID)
+
+	return byName
+}
+
+// finishedItems is items, but it also waits until no item is IN_PROGRESS. Use it when the launch stays
+// open: finishing the launch is what otherwise guarantees that the item finishes were processed.
+func (e *env) finishedItems(t *testing.T, launchID int64, want int) map[string]*testItem {
+	t.Helper()
+
+	byName := map[string]*testItem{}
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		clear(byName)
+		var page struct {
+			Content []testItem `json:"content"`
+		}
+		if !assert.NoError(
+			c,
+			e.get(
+				t.Context(),
+				"item?page.size=100&filter.eq.launchId="+strconv.FormatInt(launchID, 10),
+				&page,
+			),
+		) {
+			return
+		}
+		for i := range page.Content {
+			item := &page.Content[i]
+			byName[item.Name] = item
+			assert.NotEqual(c, "IN_PROGRESS", item.Status, "item %q", item.Name)
+		}
+		assert.Len(c, byName, want)
+	}, eventuallyTimeout, eventuallyTick, "expected %d finished test items in launch %d", want, launchID)
 
 	return byName
 }

@@ -25,15 +25,27 @@ type recordedItem struct {
 // hierarchyServer is a ReportPortal fake that gives every started item its own ID and records the
 // requests, so tests can check the reported hierarchy and request bodies.
 type hierarchyServer struct {
-	mu          sync.Mutex
-	items       []recordedItem
-	finishes    map[string]map[string]any // item ID -> finish body
-	launchStart map[string]any
+	mu       sync.Mutex
+	items    []recordedItem
+	finishes map[string]map[string]any // item ID -> finish body
+	// finishStatuses are the statuses an item was finished with, in order (a reused item is finished
+	// more than once)
+	finishStatuses map[string][]string
+	launchStart    map[string]any
+	// launchFinish is the body of the launch finish request
+	launchFinish map[string]any
+	// logs are the reported log entries, in the order the batches arrived
+	logs []map[string]any
+	// rejectLogs makes the server answer every log the way ReportPortal rejects one: inside a 201
+	rejectLogs bool
 }
 
 func newHierarchyServer(t *testing.T, project string) (*hierarchyServer, *httptest.Server) {
 	t.Helper()
-	rec := &hierarchyServer{finishes: map[string]map[string]any{}}
+	rec := &hierarchyServer{
+		finishes:       map[string]map[string]any{},
+		finishStatuses: map[string][]string{},
+	}
 	decode := func(r *http.Request) map[string]any {
 		var body map[string]any
 		require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
@@ -53,7 +65,10 @@ func newHierarchyServer(t *testing.T, project string) (*hierarchyServer, *httpte
 	})
 	mux.HandleFunc(
 		"PUT /api/v2/"+project+"/launch/launch-1/finish",
-		func(w http.ResponseWriter, _ *http.Request) {
+		func(w http.ResponseWriter, r *http.Request) {
+			rec.mu.Lock()
+			rec.launchFinish = decode(r)
+			rec.mu.Unlock()
 			reply(
 				w,
 				map[string]string{"id": "launch-1", "link": "http://rp.example/ui/#launches/all/1"},
@@ -78,12 +93,34 @@ func newHierarchyServer(t *testing.T, project string) (*hierarchyServer, *httpte
 			body := decode(r)
 			rec.mu.Lock()
 			rec.finishes[r.PathValue("id")] = body
+			status, _ := body["status"].(string)
+			rec.finishStatuses[r.PathValue("id")] = append(
+				rec.finishStatuses[r.PathValue("id")],
+				status,
+			)
 			rec.mu.Unlock()
 			reply(w, map[string]string{"message": "finished"})
 		},
 	)
-	mux.HandleFunc("POST /api/v2/"+project+"/log", func(w http.ResponseWriter, _ *http.Request) {
-		reply(w, map[string]any{"responses": []map[string]string{{"id": "log-1"}}})
+	mux.HandleFunc("POST /api/v2/"+project+"/log", func(w http.ResponseWriter, r *http.Request) {
+		var batch []map[string]any
+		require.NoError(t, json.Unmarshal([]byte(r.FormValue("json_request_part")), &batch))
+		rec.mu.Lock()
+		rec.logs = append(rec.logs, batch...)
+		reject := rec.rejectLogs
+		rec.mu.Unlock()
+		responses := make([]map[string]string, 0, len(batch))
+		for i := range batch {
+			if reject {
+				responses = append(responses, map[string]string{
+					"message":    "com.epam.ReportPortalException: rejected\n\tat com.epam.Some.method(Some.java:1)",
+					"stackTrace": "ReportPortalException: rejected",
+				})
+				continue
+			}
+			responses = append(responses, map[string]string{"id": fmt.Sprintf("log-%d", i)})
+		}
+		reply(w, map[string]any{"responses": responses})
 	})
 
 	srv := httptest.NewServer(mux)

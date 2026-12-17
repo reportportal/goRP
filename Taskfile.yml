@@ -34,6 +34,11 @@ tasks:
     cmds:
       - "{{.GO}} test -tags e2e -count=1 -v ./e2e/... {{.CLI_ARGS}}"
 
+  conformance:
+    desc: "Report the rp-skills showcase scenarios to a sandbox ReportPortal and check them (see conformance/README.md, not part of CI)"
+    cmds:
+      - "./conformance/run.sh {{.CLI_ARGS}}"
+
   vet:
     desc: Run go vet
     cmds:

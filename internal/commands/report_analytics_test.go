@@ -160,6 +160,25 @@ func TestReportLaunch_NoAnalyticsEventWithoutLaunch(t *testing.T) {
 	assert.Equal(t, int32(0), calls.Load())
 }
 
+// report append starts no launch, so it sends no event: the command that started the launch has sent it.
+func TestReportAppend_SendsNoAnalyticsEvent(t *testing.T) {
+	var calls atomic.Int32
+	stubAnalytics(t, func(context.Context, string, string) error {
+		calls.Add(1)
+		return nil
+	})
+
+	srv := newAppendServer(t, launchStatusInProgress, launchBeforeEvents, false)
+	file := writeEventLines(t, event("run", "TestOne"), event("pass", "TestOne"), event("pass", ""))
+	require.NoError(t, appendTo(t, srv, file, existingUUID))
+
+	srv.mu.Lock()
+	reported := len(srv.itemFinishes)
+	srv.mu.Unlock()
+	assert.Equal(t, 2, reported, "the results were reported")
+	assert.Zero(t, calls.Load())
+}
+
 // A canceled run (Ctrl-C) cancels the event instead of waiting for it.
 func TestReportLaunch_CancelCancelsAnalyticsEvent(t *testing.T) {
 	project := "testproj"

@@ -2,28 +2,17 @@ package gorp
 
 import (
 	"context"
-	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
 
 	"golang.org/x/oauth2"
-	"resty.dev/v3"
 
 	"github.com/reportportal/goRP/v6/pkg/openapi"
 )
 
 const defaultHTTPTimeout = 30 * time.Second
-
-type HTTPError struct {
-	StatusCode int
-	Response   string
-}
-
-func (e *HTTPError) Error() string {
-	return fmt.Sprintf("status code error: %d\n%s", e.StatusCode, e.Response)
-}
 
 func getClient(ctx context.Context) *http.Client {
 	if ctx != nil {
@@ -70,27 +59,26 @@ type Client struct {
 }
 
 // NewClient creates new instance of Client
-// host - server hostname
-// project - name of the project
-// apiKey - User Token (see user profile page)
-func NewClient(u *url.URL, clientOption ClientOption) *Client {
+// u - URL of the server
+// clientOption - authentication, see [WithApiKeyAuth] and [WithPasswordOwnerGrantAuth]
+// opts - optional settings, see [Option]
+func NewClient(u *url.URL, clientOption ClientOption, opts ...Option) *Client {
+	o := newClientOptions(opts)
 	httpClient := clientOption()
-	httpResty := resty.NewWithClient(httpClient).
-		SetBaseURL(u.String()).
-		AddResponseMiddleware(defaultHTTPErrorHandler)
 	return &Client{
 		launchClient: &launchClient{
-			http: httpResty,
+			http: o.newResty(httpClient, u.String()),
 		},
-		APIClient: newAPIClient(u, httpClient),
+		APIClient: newAPIClient(u, httpClient, o),
 	}
 }
 
-func newAPIClient(u *url.URL, httpClient *http.Client) *openapi.APIClient {
+func newAPIClient(u *url.URL, httpClient *http.Client, o *clientOptions) *openapi.APIClient {
 	conf := openapi.NewConfiguration()
 	conf.HTTPClient = httpClient
 	conf.Scheme = u.Scheme
 	conf.Host = u.Host
+	conf.ResponseMiddleware = OpenAPIErrorMiddleware
 	// The generated client takes only scheme and host from the configuration and builds the request path from the
 	// server URL of the spec ("/api"). Prepend the path of the host URL, so a ReportPortal served under a path prefix
 	// (https://srv/reportportal) is addressed the same way as by the Resty clients.
@@ -99,5 +87,6 @@ func newAPIClient(u *url.URL, httpClient *http.Client) *openapi.APIClient {
 			conf.Servers[i].URL = prefix + conf.Servers[i].URL
 		}
 	}
+	o.configureOpenAPI(conf)
 	return openapi.NewAPIClient(conf)
 }

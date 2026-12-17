@@ -9,7 +9,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/reportportal/goRP/v5/pkg/openapi"
+	"github.com/reportportal/goRP/v6/pkg/openapi"
 )
 
 // ReportPortal writes ErrorRS.errorCode as a number (see ErrorRS.ErrorTypeSerializer in service-api),

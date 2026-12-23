@@ -339,7 +339,6 @@ func reportCmd(filePath, launchName string, reportEmpty bool) *cli.Command {
 		&cli.StringSliceFlag{Name: "attr"},
 		&cli.BoolFlag{Name: "skipped-issue", Value: true},
 		&cli.BoolFlag{Name: "retries", Value: true},
-		&cli.BoolFlag{Name: "legacy-test-items"},
 	}
 	return cmd
 }

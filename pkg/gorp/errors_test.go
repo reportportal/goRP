@@ -11,7 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/reportportal/goRP/v5/pkg/openapi"
+	"github.com/reportportal/goRP/v6/pkg/openapi"
 )
 
 const htmlPage = "<!DOCTYPE html>\n<html><head><title>ReportPortal</title></head>\n<body><div id=\"app\"></div></body></html>"

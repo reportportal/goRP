@@ -16,6 +16,8 @@ import (
 type ReportingClient struct {
 	project string
 	http    *resty.Client
+	// retryStarts is set by WithRetry: starts get a client UUID and may be sent again
+	retryStarts bool
 }
 
 // NewReportingClient creates new instance of ReportingClient
@@ -28,10 +30,21 @@ func NewReportingClient(
 	clientOption ClientOption,
 	opts ...Option,
 ) *ReportingClient {
+	o := newClientOptions(opts)
 	return &ReportingClient{
-		project: project,
-		http:    newClientOptions(opts).newResty(clientOption(), host),
+		project:     project,
+		http:        o.newResty(o.retry.httpClient(clientOption()), host),
+		retryStarts: o.retry.enabled(),
 	}
+}
+
+// startRequest prepares a start for retries (see [withStartUUID]); without [WithRetry] it is sent as is.
+func (c *ReportingClient) startRequest(ctx context.Context, body any) (context.Context, any) {
+	if !c.retryStarts {
+		return ctx, body
+	}
+
+	return withStartUUID(ctx, body)
 }
 
 // StartLaunch starts new launch in RP
@@ -55,6 +68,7 @@ func (c *ReportingClient) startLaunch(
 	body interface{},
 ) (*openapi.EntryCreatedAsyncRS, error) {
 	var rs openapi.EntryCreatedAsyncRS
+	ctx, body = c.startRequest(ctx, body)
 	_, err := c.http.R().
 		SetContext(ctx).
 		SetPathParam("project", c.project).
@@ -198,6 +212,7 @@ func (c *ReportingClient) startTest(
 	body interface{},
 ) (*openapi.EntryCreatedAsyncRS, error) {
 	var rs openapi.EntryCreatedAsyncRS
+	ctx, body = c.startRequest(ctx, body)
 	_, err := c.http.R().
 		SetContext(ctx).
 		SetPathParam("project", c.project).
@@ -214,6 +229,7 @@ func (c *ReportingClient) startChildTest(
 	body interface{},
 ) (*openapi.EntryCreatedAsyncRS, error) {
 	var rs openapi.EntryCreatedAsyncRS
+	ctx, body = c.startRequest(ctx, body)
 	_, err := c.http.R().
 		SetContext(ctx).
 		SetPathParams(map[string]string{

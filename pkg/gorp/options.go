@@ -22,6 +22,7 @@ type ResponseMiddleware func(resp *http.Response, body []byte) error
 
 type clientOptions struct {
 	responseMiddlewares []ResponseMiddleware
+	retry               retryPolicy
 }
 
 func newClientOptions(opts []Option) *clientOptions {

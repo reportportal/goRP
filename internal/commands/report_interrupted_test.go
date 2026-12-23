@@ -1,6 +1,7 @@
 package commands
 
 import (
+	"encoding/json"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -284,4 +285,83 @@ func TestCutOffOf(t *testing.T) {
 	for output, want := range tests {
 		assert.Equal(t, want, cutOffOf(output), output)
 	}
+}
+
+// A test that runs again (gotestsum --rerun-fails, retries on) and is cut off by the timeout in its
+// rerun: the rerun is INTERRUPTED, as the error of the first run does not belong to it, and the reused
+// parent stays FAILED because of a failed subtest of the first run that did not run again.
+func TestReportLaunch_CutOffRerun(t *testing.T) {
+	t.Parallel()
+
+	line := func(action, test, output, outputType string) string {
+		ev := map[string]string{
+			"Time":    "2025-01-01T00:00:00Z",
+			"Action":  action,
+			"Package": "p",
+		}
+		for k, v := range map[string]string{"Test": test, "Output": output, "OutputType": outputType} {
+			if v != "" {
+				ev[k] = v
+			}
+		}
+		b, err := json.Marshal(ev)
+		require.NoError(t, err)
+		return string(b)
+	}
+	srv := newRecordingServer(t, "testproj", false)
+	file := writeEvents(t, []string{
+		// the first run: TestT/a reports an error, TestT/b fails without one
+		line("run", "TestT", "", ""),
+		line("run", "TestT/a", "", ""),
+		line("output", "TestT/a", "    x_test.go:1: boom\n", "error"),
+		line("fail", "TestT/a", "", ""),
+		line("run", "TestT/b", "", ""),
+		line("fail", "TestT/b", "", ""),
+		line("fail", "TestT", "", ""),
+		line("output", "", "FAIL\n", "frame"),
+		line("fail", "", "", ""),
+		// the rerun of TestT/a hangs until the timeout
+		line("run", "TestT", "", ""),
+		line("run", "TestT/a", "", ""),
+		line("output", "TestT/a", "panic: test timed out after 1s\n", ""),
+		line("output", "", "FAIL\tp\t1.0s\n", "frame"),
+		line("fail", "", "", ""),
+	})
+	cfg := &clientConfig{URL: srv.URL, Project: "testproj", ApiKey: "tok"}
+
+	_, _, err := reportLaunch(t.Context(), cfg, reportCmd(file, "launch", false))
+
+	require.NoError(t, err, "a timeout is a test result, not an interrupted run")
+	assert.Equal(t, []itemFinish{
+		{"test-2", "FAILED"},
+		{"test-3", "FAILED"},
+		{"test-1", "FAILED"},
+		{"suite-1", "FAILED"},
+		{"test-4", "INTERRUPTED"}, // the rerun of TestT/a
+		{"test-1", "FAILED"},      // TestT, reused: TestT/b of the first run failed
+		{"suite-1", "FAILED"},
+	}, srv.finishes(t))
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	require.Len(t, srv.launchFinish, 1)
+	assert.Contains(t, srv.launchFinish[0], `"status":"FAILED"`)
+}
+
+// `report append` finishes the tests that are open at the end of the input as INTERRUPTED, but leaves
+// the launch to whoever started it and keeps its exit code: the interrupted state is not reported.
+func TestReportAppend_EndOfInputWithOpenItems(t *testing.T) {
+	t.Parallel()
+
+	srv := newAppendServer(t, launchStatusInProgress, launchBeforeEvents, false)
+	file := writeEvents(t, []string{
+		`{"time":"2025-01-01T00:00:00Z","action":"run","package":"p","test":"TestA"}`,
+		`{"time":"2025-01-01T00:00:01Z","action":"output","package":"p","test":"TestA","output":"x\n"}`,
+	})
+
+	require.NoError(t, appendTo(t, srv, file, existingUUID))
+
+	assert.Equal(t, []itemFinish{{"test-1", "INTERRUPTED"}, {"suite-1", "INTERRUPTED"}}, srv.finishes(t))
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	assert.Empty(t, srv.launchFinish, "the shared launch is not finished")
 }

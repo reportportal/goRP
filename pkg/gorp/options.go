@@ -5,7 +5,7 @@ import (
 
 	"resty.dev/v3"
 
-	"github.com/reportportal/goRP/v5/pkg/openapi"
+	"github.com/reportportal/goRP/v6/pkg/openapi"
 )
 
 // Option configures a [Client] or a [ReportingClient]. Pass options to [NewClient] and

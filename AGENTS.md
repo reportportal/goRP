@@ -18,7 +18,7 @@ A Go CLI tool (`gorp`) and library (`pkg/gorp`) for [ReportPortal](https://repor
 | `conformance/` | rp-skills showcase tests for `report test2json` (`conformance` build tag, never run by `go test ./...`/CI), `showcase.json` manifest, `run.sh`; see its README |
 | `scripts/` | OpenAPI spec preprocessing filter (`openapi-preprocess.jq`, run through the `jq` Docker image), generator ignore list (`openapi-generator-ignore`), short-name type aliases template (`openapi-compat/`) |
 | `Taskfile.yml` | Task runner for build, test, lint, fmt, OpenAPI codegen |
-| `.claude/skills/reportportal/` | Skill for CLI/library reporting workflows (`start-launch`, `test2json`, quality gates, etc.). `.cursor/skills/reportportal/SKILL.md` symlinks to it — same file, don't edit both |
+| `.claude/skills/gorp/` | Skill for CLI/library reporting workflows (`start-launch`, `test2json`, quality gates, etc.). `.cursor/skills/gorp/SKILL.md` symlinks to it — same file, don't edit both |
 
 ### `internal/commands/`
 
@@ -83,8 +83,7 @@ Settings are read from three sources (lowest → highest precedence):
 2. Environment variables (`GORP_API_KEY`, `GORP_PROJECT`, `GORP_HOST`, plus per-command vars like `LAUNCH_UUID`, `ITEM_UUID`)
 3. CLI flags (`--host`, `--api-key`, `--project`, plus per-command flags)
 
-`GORP_UUID` and `--uuid` are deprecated aliases for `GORP_API_KEY`/`--api-key`; a deprecation
-warning is logged when they're used (see `main.go`'s `Before` hook). `-u` is a regular short alias of `--api-key`.
+`-u` is the short alias of `--api-key`. The v5 aliases `GORP_UUID` and `--uuid` were removed in v6.
 
 Global flag `--log-level` (default `info`; source locations are logged only at `debug`) controls `slog` verbosity; it is *not* validated
 against a fixed enum — pass any value `slog.Level.UnmarshalText` accepts (`debug`, `info`, `warn`, `error`).
@@ -123,8 +122,8 @@ The suite skips itself when no credentials are configured.
 ## Code conventions
 
 - **Go version:** 1.27 (see `go.mod`; module requires `go 1.27.0`).
-- **Module path:** `github.com/reportportal/goRP/v5`.
-- **Imports:** three groups enforced by `gci` (`.golangci.yml`) — `standard`, `default` (third-party), `prefix(github.com/reportportal/goRP/v5)` (internal).
+- **Module path:** `github.com/reportportal/goRP/v6`.
+- **Imports:** three groups enforced by `gci` (`.golangci.yml`) — `standard`, `default` (third-party), `prefix(github.com/reportportal/goRP/v6)` (internal).
 - **Formatting:** `gofumpt` with `extra-rules: true`, max line length 140 (`lll` linter). Run `task fmt`, don't hand-format.
 - **Context:** every `ReportingClient` method takes `ctx context.Context` as the first argument and passes it to the underlying Resty request via `.SetContext(ctx)`.
 - **Errors:** use `fmt.Errorf("…: %w", err)` for wrapping. Do not swallow errors (except in `defer` close, where logging via `slog` is acceptable).
@@ -146,7 +145,6 @@ The suite skips itself when no credentials are configured.
 - `ReportingClient.SaveLog` sends a one-entry multipart batch: a plain JSON body on `/log` is deprecated in ReportPortal 6.x.
 - `report test2json` reports a test that runs again in the same stream (`go test -count=N`, `gotestsum --rerun-fails`) as a ReportPortal retry (`--retries`, default on; see `startTest` in `reporter.go`). `retryOf` must be the UUID of the **latest** run: the server skips a `retryOf` that points to an item which is itself a retry, and the run then becomes one more counted item. Tests with subtests and suites are never retried; their item is reused (`reopen`) and finished again, which the server allows for items with children. Fixtures in `internal/commands/testdata/retries/` are real `go test`/gotestsum output.
 - `report append` is `report test2json` without the launch: both are thin wrappers over `runReporter` in `report.go`. `append` has only the item flags (`test2jsonItemFlags`) plus a required `--launch-uuid`; launch-level flags stay on `test2json` only, so there are no flag-combination rules to maintain. The reporter option `existing` means: don't start or finish the launch, and on interrupt finish only the reporter's own items. The launch is looked up **once** (`GetLaunchByUUID`, a 404 fails at once, no polling), because the reporting API silently drops items for an unknown launch or items older than the launch. `append` sends no usage analytics event: `startAnalytics` is called by `startLaunch` only.
-- `--legacy-test-items` (deprecated, in `test2jsonItemFlags`, so on `test2json` and `append`) changes only where an item is reported and how it is named (`TEST`, flat under the suite, full name). `startTest` still finds the test it is a subtest of (`parentOf`) for the `key=value` parameters, and a repeated run is still a retry; no legacy item is a container, so a test with subtests is retried like any other instead of being reused (`reopen`).
 - `Statuses.Canceled` (Go identifier, American spelling) serializes to the string `"CANCELLED"` (British spelling, matching the ReportPortal API) — don't "fix" the string value to match the identifier.
 - Generated types use long fully-qualified names (`ComEpamReportportal...`); short names (`StartLaunchRQ`, `PageMetadata`, …) are type aliases kept for backward compatibility in `scripts/openapi-compat/compat.go.tmpl`, which `task generate-openapi-client` copies to `pkg/openapi/compat.go`. If a regenerated spec renames a type, `go build` fails in `compat.go` — fix the template. An alias must point to the type with the same meaning, not just one that compiles: e.g. `LaunchResource` is the reporting model, while launch list/get endpoints return `LaunchViewModel` / `PageLaunchViewModel`.
 
@@ -160,7 +158,7 @@ The suite skips itself when no credentials are configured.
 - Do not use `fmt.Println`/`fmt.Printf` for CLI command output — use `fmt.Fprintln(cmd.Writer, …)` / `fmt.Fprintf(cmd.Writer, …)` instead.
 - Do not change the quality-gate failure exit code (`10`) without checking CI usage first.
 - Do not hand-run `gofmt`/`goimports` as a substitute for `task fmt` — the project's `gci`/`gofumpt` settings (module path, local-prefixes, extra-rules) aren't applied by bare `gofmt`.
-- **Do not fork `CLAUDE.md`, `.cursor/rules/gorp.mdc`, or either `SKILL.md` into separate content** — they are symlinks/pointers to this file and to `.claude/skills/reportportal/SKILL.md` respectively. Edit the canonical file only.
+- **Do not fork `CLAUDE.md`, `.cursor/rules/gorp.mdc`, or either `SKILL.md` into separate content** — they are symlinks/pointers to this file and to `.claude/skills/gorp/SKILL.md` respectively. Edit the canonical file only.
 
 ## Verifying changes
 

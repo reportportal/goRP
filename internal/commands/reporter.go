@@ -672,6 +672,9 @@ func (r *reporter) startTest(ev *testEvent) error {
 		Retry:      openapi.PtrBool(false),
 		Parameters: parameters,
 	}
+	// an error reported by an earlier run does not belong to this one, also for a container that is
+	// reused (its failed subtests of earlier runs still count, see finishOpenItems)
+	delete(r.erroredTests, testKey{ev.Package, ev.Test})
 	// a previous run that is still open is not a previous run: the name is not unique in the stream
 	if previous, seen := r.tests[testID]; seen && r.retries &&
 		!slices.Contains(r.openItems, previous) {
@@ -682,8 +685,6 @@ func (r *reporter) startTest(ev *testEvent) error {
 		rq.Retry = openapi.PtrBool(true)
 		rq.RetryOf = openapi.PtrString(previous)
 	}
-	// an error reported by an earlier run does not belong to this one
-	delete(r.erroredTests, testKey{ev.Package, ev.Test})
 	rs, err := r.client.StartChildTest(r.ctx, parentID, rq)
 	if err != nil {
 		return err

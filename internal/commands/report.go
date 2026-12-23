@@ -22,6 +22,14 @@ import (
 // agentName identifies gorp in the "agent" system attribute of the launches it reports.
 const agentName = "gorp"
 
+// exitCodeInterrupted is the exit code of `report test2json` when the test run was interrupted: a test
+// binary was killed by a signal, or the input ended while tests were running. The launch is reported
+// and finished all the same.
+const exitCodeInterrupted = 11
+
+// errRunInterrupted is returned by reportLaunch, together with the launch, when the run was interrupted.
+var errRunInterrupted = errors.New("the test run was interrupted")
+
 // scannerMaxLine bounds a single test2json line; output events can be larger than bufio's 64 KB default.
 const scannerMaxLine = 10 * 1024 * 1024
 
@@ -156,7 +164,8 @@ func reportTest2Json(ctx context.Context, cmd *cli.Command) error {
 
 	// start reporting of the launch
 	launchID, launchLink, err := reportLaunch(ctx, cfg, cmd)
-	if err != nil {
+	interrupted := errors.Is(err, errRunInterrupted)
+	if err != nil && !interrupted {
 		return err
 	}
 	// check if we need to print launch UUID (and the link, if the server returned one)
@@ -165,6 +174,13 @@ func reportTest2Json(ctx context.Context, cmd *cli.Command) error {
 		if launchLink != "" {
 			_, _ = fmt.Fprintf(cmd.Writer, "ReportPortal Launch: %s\n", launchLink)
 		}
+	}
+	// an interrupted run is incomplete: its exit code wins over the quality gate, which isn't checked
+	if interrupted {
+		return cli.Exit(
+			"the test run was interrupted: the tests that were still running are reported as INTERRUPTED",
+			exitCodeInterrupted,
+		)
 	}
 	// check if we need to check quality gate
 	if cmd.Bool("quality-gate-check") {
@@ -183,7 +199,8 @@ func reportTest2Json(ctx context.Context, cmd *cli.Command) error {
 	return nil
 }
 
-// reportLaunch reports the test2json input as a new launch and returns its UUID and UI link.
+// reportLaunch reports the test2json input as a new launch and returns its UUID and UI link. When the
+// test run was interrupted, the launch is returned together with errRunInterrupted.
 func reportLaunch(
 	ctx context.Context,
 	cfg *clientConfig,
@@ -212,6 +229,9 @@ func reportLaunch(
 	)
 	if err != nil {
 		return "", "", err
+	}
+	if rep.interrupted {
+		return rep.launchUUID, rep.launchLink, errRunInterrupted
 	}
 	return rep.launchUUID, rep.launchLink, nil
 }

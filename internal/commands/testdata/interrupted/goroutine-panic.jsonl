@@ -1,0 +1,6 @@
+{"Time":"2026-12-14T14:58:04.06987-05:00","Action":"run","Package":"probe","Test":"TestGoPanic"}
+{"Time":"2026-12-14T14:58:04.069924-05:00","Action":"output","Package":"probe","Test":"TestGoPanic","Output":"=== RUN   TestGoPanic\n","OutputType":"frame"}
+{"Time":"2026-12-14T14:58:04.072417-05:00","Action":"output","Package":"probe","Test":"TestGoPanic","Output":"panic: boom\n"}
+{"Time":"2026-12-14T14:58:04.07245-05:00","Action":"output","Package":"probe","Test":"TestGoPanic","Output":"probe.TestGoPanic.func1()\n"}
+{"Time":"2026-12-14T14:58:04.072867-05:00","Action":"output","Package":"probe","Output":"FAIL\tprobe\t0.121s\n","OutputType":"frame"}
+{"Time":"2026-12-14T14:58:04.072876-05:00","Action":"fail","Package":"probe","Elapsed":0.121}

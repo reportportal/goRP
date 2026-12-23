@@ -244,6 +244,7 @@ the reporter; to fully decouple them, write the stream to a file and report it a
 | `--attr` | `-a` | | | Launch attribute, format `key:value` or `value`. Repeatable. |
 | `--description` | | `LAUNCH_DESCRIPTION` | | Launch description |
 | `--mode` | | `LAUNCH_MODE` | `DEFAULT` | Launch mode: `DEFAULT` or `DEBUG` (case-insensitive). Any other value is rejected before anything is sent. |
+| `--launch-status` | | `LAUNCH_STATUS` | | Finish the launch with this status instead of the one ReportPortal computes: `PASSED`, `FAILED`, `STOPPED`, `SKIPPED`, `INTERRUPTED`, `CANCELLED`, `INFO` or `WARN` (case-insensitive). Any other value is rejected before anything is sent. Suites still get no status; an interrupted run is finished `INTERRUPTED` anyway |
 | `--rerun` | | `LAUNCH_RERUN` | `false` | Report into the latest launch with the same name instead of creating a new one |
 | `--rerun-of` | | `LAUNCH_RERUN_OF` | | UUID of the launch to rerun. Implies `--rerun`. |
 | `--reportEmptyPkg` | `--ep` | `REPORT_EMPTY_PKG` | `false` | Report packages with no test files |
@@ -270,7 +271,18 @@ a random ID kept in `~/.rp/rp.properties`; nothing about your server, project or
 to any value to turn it off. The event is sent in the background and waited for 3 s at most; it never fails the
 command. `report append` starts no launch and sends none. The library's `ReportingClient` sends none; a Go program may call `gorp.SendLaunchStartEvent` itself.
 
-The launch finishes as `FAILED` if any test or package failed, otherwise `PASSED`. If the run is interrupted
+> **Behaviour change:** a run with a skipped test now finishes `FAILED`, also with `--skipped-issue=false`.
+> Earlier versions sent `PASSED` from go test's result. Use `--launch-status PASSED` to force a green launch.
+
+The launch and the package suites are finished without a status, so ReportPortal computes it from the tests
+(RPF-STATUS-005): `FAILED` if any test is not `PASSED`, otherwise `PASSED`. A skipped test makes the suite and the
+launch `FAILED`, also with `--skipped-issue=false` (the test gets no defect, but the status is still `FAILED`, as the
+server computes it). A test with subtests is finished `FAILED` when one of its subtests is not `PASSED` (e.g. skipped),
+since the server looks at direct children only. A package that failed on its own is finished `FAILED`: one that could
+not be built gets a suite with the build output as an `ERROR` log, also without `--reportEmptyPkg`; one that failed
+while its tests passed (e.g. in `TestMain`) is `FAILED` too. A package with no test files, reported with
+`--reportEmptyPkg`, is an empty suite that ReportPortal stores as `PASSED`. `--launch-status` forces the status of
+the launch (not of the suites). The exit code of `gorp` does not depend on the test results. If the run is interrupted
 (Ctrl-C, `SIGTERM`) or the input stream breaks midway, items that are still running are finished as `INTERRUPTED`,
 followed by the launch, so nothing is left `IN_PROGRESS`. A second Ctrl-C terminates immediately.
 
@@ -287,7 +299,7 @@ ID is not affected: it stays the full test name.
 
 **Build failures.** A package that does not compile (or fails `go vet`) runs no test. With Go 1.24 or later,
 `go test -json` puts the compiler output into the stream; the package is then reported as a `FAILED` suite with
-that output as one `ERROR` log, and the launch is `FAILED`. A broken dependency fails every package that imports
+that output as one `ERROR` log, and ReportPortal computes `FAILED` for the launch. A broken dependency fails every package that imports
 it, each with the same log. Such a suite has no test items, so it does not show up in the launch's
 total/passed/failed numbers. With older Go versions the build output goes to stderr, which gorp does not see: the
 suite is reported as `FAILED` without the log.
@@ -303,8 +315,12 @@ retries (with their logs).
   container that is not counted itself: it is reported once and finished again by every run, and its subtests are
   the retries. Subtests that do not run again (gotestsum reruns only the failed ones) stay as they are.
 - The launch is `FAILED` when the last run of a test or of a package failed. For `go test -count=N` a failed run
-  fails the package, so the launch is `FAILED` although the last run of every test may have passed. For gotestsum a
-  rerun that passes makes the package pass, so the launch is `PASSED`, like gotestsum's own exit code.
+  fails the package while the last run of every test may have passed: the package failed on its own, its suite is
+  finished `FAILED`, and so is the launch. For gotestsum a rerun that passes makes the package pass, so the launch
+  is `PASSED`, like gotestsum's own exit code. A suite that is finished again by a later run of its package gets
+  its status sent explicitly, as before, with what the server would compute: `FAILED` if the last run of one of its
+  tests is not `PASSED` or the package failed on its own, otherwise `PASSED` (with `--retries=false` the earlier
+  runs stay counted items, and a `FAILED` suite stays `FAILED`).
 - **This changes the statistics for `-count=N`.** Before, every run was a separate item: `-count=3` of 10 tests
   gave `total 30`. Now it gives `total 10`, each with two retries, and a test that failed in an earlier run and
   passed in the last one is counted as passed. To find flaky tests, look for items with retries; to count every
@@ -491,13 +507,13 @@ gorp report finish-test \
 Finish a launch. Prints the launch UUID and, on the next line, the link to the launch in the ReportPortal UI.
 
 ```sh
-gorp report finish-launch --launch-uuid "$LAUNCH_UUID" --status PASSED
+gorp report finish-launch --launch-uuid "$LAUNCH_UUID"
 ```
 
 | Flag | Short | Env var | Default | Description |
 |------|-------|---------|---------|-------------|
 | `--launch-uuid` | | `LAUNCH_UUID` | | **Required.** Launch UUID |
-| `--status` | | | | Launch status: `PASSED`, `FAILED`, `STOPPED`, etc. |
+| `--status` | | | | Launch status: `PASSED`, `FAILED`, `STOPPED`, etc. Leave it out to let ReportPortal compute it from the items |
 | `--description` | | | | Text appended to the launch description given at start |
 | `--attr` | `-a` | | | Attribute. Repeatable. Added to the ones given at start. |
 
@@ -793,6 +809,7 @@ typed values and report an unknown value with an error wrapping `gorp.ErrUnknown
 | `FILE` | `--file` | Input file for `report test2json` and `report append` |
 | `LAUNCH_DESCRIPTION` | `--description` | Launch description for `report test2json` |
 | `LAUNCH_MODE` | `--mode` | Launch mode for `report test2json` (`DEFAULT` or `DEBUG`) |
+| `LAUNCH_STATUS` | `--launch-status` | `report test2json`: status to finish the launch with instead of the computed one |
 | `LAUNCH_RERUN` | `--rerun` | `report test2json`: rerun the latest launch with the same name |
 | `LAUNCH_RERUN_OF` | `--rerun-of` | `report test2json`: UUID of the launch to rerun |
 | `REPORT_EMPTY_PKG` | `--reportEmptyPkg` | Report packages with no tests |

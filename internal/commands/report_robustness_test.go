@@ -265,6 +265,16 @@ func TestReportLaunch_StatusesLeftToServer(t *testing.T) {
 			wantSuite: "FAILED",
 		},
 		{
+			// TestMain fails before any test runs: without a suite nothing would show the failure
+			name: "package failed before any test",
+			events: []string{
+				`{"time":"2025-01-01T00:00:00Z","action":"start","package":"p"}`,
+				`{"time":"2025-01-01T00:00:01Z","action":"output","package":"p","output":"FAIL\tp\t0.1s\n"}`,
+				`{"time":"2025-01-01T00:00:02Z","action":"fail","package":"p"}`,
+			},
+			wantSuite: "FAILED",
+		},
+		{
 			name:        "build failure, empty packages reported",
 			reportEmpty: true,
 			events: []string{
@@ -353,7 +363,7 @@ func TestReportLaunch_PackageWithoutTestsIsSkipped(t *testing.T) {
 func TestReporterLog_ItemUUID(t *testing.T) {
 	t.Parallel()
 
-	rep := newTestReporter()
+	rep, rec := newTestReporter(t)
 	rep.suites = map[string]string{"p": "suite-1"}
 	rep.tests["p/TestA"] = "test-1"
 
@@ -361,14 +371,16 @@ func TestReporterLog_ItemUUID(t *testing.T) {
 	rep.log(&testEvent{Action: testActionOutput, Package: "p", Output: "package level\n"})
 	rep.log(&testEvent{Action: testActionOutput, Package: "other", Output: "no suite\n"})
 
-	require.Len(t, rep.logs, 2)
-	assert.Equal(t, "test-1", rep.logs[0].GetItemUuid())
-	assert.Equal(t, "suite-1", rep.logs[1].GetItemUuid())
-	// output of a package without a suite waits for one, and goes to the launch when there is none
-	require.Len(t, rep.pendingLogs["other"], 1)
-	rep.sendPendingLogs("other", "")
-	require.Len(t, rep.logs, 3)
-	assert.Nil(t, rep.logs[2].ItemUuid, "log without an item must not carry an empty item uuid")
+	logs := sentLogs(t, rep, rec)
+	require.Len(t, logs, 3)
+	assert.Equal(t, "test-1", logs[0]["itemUuid"])
+	assert.Equal(t, "suite-1", logs[1]["itemUuid"])
+	assert.NotContains(
+		t,
+		logs[2],
+		"itemUuid",
+		"log without an item must not carry an empty item uuid",
+	)
 }
 
 func TestEntryID(t *testing.T) {

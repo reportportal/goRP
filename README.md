@@ -33,6 +33,7 @@ Exit code `10` means the quality gate failed; see [Exit Codes](#exit-codes).
    - [launch list](#launch-list)
    - [launch merge](#launch-merge)
    - [report test2json](#report-test2json)
+   - [report append](#report-append)
    - [report start-launch](#report-start-launch)
    - [report start-test](#report-start-test)
    - [report log](#report-log)
@@ -247,6 +248,7 @@ the reporter; to fully decouple them, write the stream to a file and report it a
 | `--rerun-of` | | `LAUNCH_RERUN_OF` | | UUID of the launch to rerun. Implies `--rerun`. |
 | `--reportEmptyPkg` | `--ep` | `REPORT_EMPTY_PKG` | `false` | Report packages with no test files |
 | `--skipped-issue` | | `SKIPPED_ISSUE` | `true` | Whether skipped tests are "To Investigate" (`true`, ReportPortal's default) or "No Defect" (`false`) |
+| `--retries` | | `REPORT_RETRIES` | `true` | Report a test that runs again in the same input as a retry of its previous run. See [Repeated runs](#repeated-runs-retries). |
 | `--legacy-test-items` | | `LEGACY_TEST_ITEMS` | `false` | Deprecated, removed in v6: report tests the old way, as `TEST` items with subtests flat under the package suite. ReportPortal shows no statistics for such launches |
 | `--print-launch-uuid` | | | `false` | Print `ReportPortal Launch UUID: <uuid>` and `ReportPortal Launch: <url>` to stdout after reporting |
 | `--quality-gate-check` | `--qgc` | `QUALITY_GATE_CHECK` | `false` | Poll for quality gate result after reporting; exits `10` on failure |
@@ -262,13 +264,16 @@ Earlier versions reported every test, subtests included, as a `TEST` item direct
 its full name (`TestTable/a`). ReportPortal counts no statistics for `TEST` items, so those launches showed none.
 `uniqueId`, `codeRef` and `testCaseId` keep the full test path, so test history continues across the change. Dashboards
 and filters that select items by type `TEST` or by a subtest's full name need updating. To keep the old shape for now,
-pass `--legacy-test-items` (deprecated, removed in v6).
+pass `--legacy-test-items` (deprecated, removed in v6). The old shape changes only where the items are and how
+they are named: a `key=value` subtest still gets its parameters (see below), and a test that runs again
+is still a [retry](#repeated-runs-retries) of its previous run. As no item has children then, a test with subtests
+that runs again is a retry too, instead of one item that is reused.
 
 **Usage analytics.** Like the other ReportPortal clients, `report test2json` and `report start-launch` send one
 anonymous event to Google Analytics when they start a launch (client and agent names and versions, the Go version,
 a random ID kept in `~/.rp/rp.properties`; nothing about your server, project or tests); set `AGENT_NO_ANALYTICS`
 to any value to turn it off. The event is sent in the background and waited for 3 s at most; it never fails the
-command. The library's `ReportingClient` sends none; a Go program may call `gorp.SendLaunchStartEvent` itself.
+command. `report append` starts no launch and sends none. The library's `ReportingClient` sends none; a Go program may call `gorp.SendLaunchStartEvent` itself.
 
 > **Behaviour change:** a run with a skipped test now finishes `FAILED`, also with `--skipped-issue=false`.
 > Earlier versions sent `PASSED` from go test's result. Use `--launch-status PASSED` to force a green launch.
@@ -285,11 +290,94 @@ the launch (not of the suites). The exit code of `gorp` does not depend on the t
 (Ctrl-C, `SIGTERM`) or the input stream breaks midway, items that are still running are finished as `INTERRUPTED`,
 followed by the launch, so nothing is left `IN_PROGRESS`. A second Ctrl-C terminates immediately.
 
+**Logs.** Test output is sent in batches of 10 log entries, and at least every 5 seconds, so the output of a
+long-running test is visible in ReportPortal while the test runs. A log the server rejects fails the report in the
+same way as a failed request (the launch is finished as `INTERRUPTED`, exit code 1).
+
+**Parameters.** A subtest whose name is `key=value` (the naming convention of Go's table tests and benchmarks)
+gets that pair as a ReportPortal parameter: `t.Run("size=64", …)` → `size=64`. Several pairs in one name can be
+separated by `/` or `,` (`size=64/align=8`, `tls=true,http2=false`), and a subtest also gets the parameters of the
+subtests it is nested in. Only names that consist of such pairs count: `fails_when_n=1` (a sentence; Go turns
+spaces into underscores, so keys with `_` are not accepted), `expr=a=b` or `k=` give no parameter. The test case
+ID is not affected: it stays the full test name.
+
+**Build failures.** A package that does not compile (or fails `go vet`) runs no test. With Go 1.24 or later,
+`go test -json` puts the compiler output into the stream; the package is then reported as a `FAILED` suite with
+that output as one `ERROR` log, and ReportPortal computes `FAILED` for the launch. A broken dependency fails every package that imports
+it, each with the same log. Such a suite has no test items, so it does not show up in the launch's
+total/passed/failed numbers. With older Go versions the build output goes to stderr, which gorp does not see: the
+suite is reported as `FAILED` without the log.
+
+#### Repeated runs (retries)
+
+A test can run more than once in one input: `go test -count=N` runs every test N times, and
+`gotestsum --rerun-fails --jsonfile` appends the reruns of the failed tests. Such runs are reported as ReportPortal
+**retries**: the test case is one item with the result of its **last** run, and the earlier runs are kept as its
+retries (with their logs).
+
+- A test without subtests is a retry of its previous run. A test with subtests, like the package's suite, is a
+  container that is not counted itself: it is reported once and finished again by every run, and its subtests are
+  the retries. Subtests that do not run again (gotestsum reruns only the failed ones) stay as they are.
+- The launch is `FAILED` when the last run of a test or of a package failed. For `go test -count=N` a failed run
+  fails the package while the last run of every test may have passed: the package failed on its own, its suite is
+  finished `FAILED`, and so is the launch. For gotestsum a rerun that passes makes the package pass, so the launch
+  is `PASSED`, like gotestsum's own exit code. ReportPortal does not compute the status of an item that is finished
+  again, so a suite finished again by a later run of its package gets the status the server would compute: `FAILED`
+  if the last run of one of its tests is not `PASSED` or the package failed on its own, otherwise `PASSED` (with
+  `--retries=false` the earlier runs stay counted items, and a `FAILED` suite stays `FAILED`).
+- **This changes the statistics for `-count=N`.** Before, every run was a separate item: `-count=3` of 10 tests
+  gave `total 30`. Now it gives `total 10`, each with two retries, and a test that failed in an earlier run and
+  passed in the last one is counted as passed. To find flaky tests, look for items with retries; to count every
+  run as before, use `--retries=false`.
+
 **Reruns.** `--rerun` reports into the latest launch with the same `--launchName`, `--rerun-of <uuid>`
 into that launch whatever its name. ReportPortal then updates the tests that are reported again, adds the new
 ones and finishes the launch with the new status. If there is no launch to rerun, the server answers 404 and the
 command fails. The printed launch UUID is always the one the server answered with: for a rerun that is the UUID
 of the original launch (ReportPortal 5.13.5 and later; older servers may return a UUID that is not the launch's).
+
+---
+
+### report append
+
+Report `go test -json` output into a launch that exists already, for example when several CI jobs (shards) report
+one test run. It reads the same input as `report test2json` and reports the tests in the same way, but it does not
+start the launch and does not finish it, also not when it is interrupted (it then finishes only its own running
+items as `INTERRUPTED`). Nothing is printed.
+
+```sh
+LAUNCH_UUID=$(gorp report start-launch --name "PR #42")       # one job, before the tests run
+
+# every shard
+go test -json ./pkg/a/... | gorp report append --launch-uuid "$LAUNCH_UUID"
+go test -json ./pkg/b/... | gorp report append --launch-uuid "$LAUNCH_UUID"
+
+gorp report finish-launch --launch-uuid "$LAUNCH_UUID"        # one job, after all shards
+gorp quality-gate check --launch-uuid "$LAUNCH_UUID"
+```
+
+| Flag | Short | Env var | Default | Description |
+|------|-------|---------|---------|-------------|
+| `--launch-uuid` | | `LAUNCH_UUID` | | **Required.** UUID of the launch to report into |
+| `--file` | `-f` | `FILE` | stdin | Input file (test2json format). Reads stdin if omitted. |
+| `--reportEmptyPkg` | `--ep` | `REPORT_EMPTY_PKG` | `false` | Report packages with no test files |
+| `--skipped-issue` | | `SKIPPED_ISSUE` | `true` | Whether skipped tests are "To Investigate" (`true`) or "No Defect" (`false`) |
+| `--retries` | | `REPORT_RETRIES` | `true` | Report a test that runs again in the same input as a retry of its previous run. See [Repeated runs](#repeated-runs-retries). |
+| `--legacy-test-items` | | `LEGACY_TEST_ITEMS` | `false` | Deprecated, removed in v6: report tests the old way, see [report test2json](#report-test2json). Use the same value for every command that reports into the launch |
+
+The launch is set up with `report start-launch` (name, attributes, description, mode) and finished with
+`report finish-launch`; its quality gate is checked with `quality-gate check` after that.
+
+- Before the input is read, the launch is looked up once (`GET /api/v1/{project}/launch/uuid/{uuid}`). If it is not
+  found, the command fails at once: without this check ReportPortal would accept the results and drop them
+  silently. ReportPortal creates a launch asynchronously, so a launch that was started a moment ago may not be
+  found yet.
+- **Start the launch before the tests run.** ReportPortal silently drops items that start before their launch, so
+  the command fails when the first test event is older than the launch.
+- A launch that is already finished only gives a warning: ReportPortal accepts results for it, but does not update
+  its status.
+- The status of the launch is decided when it is finished: `finish-launch` without `--status` lets ReportPortal
+  derive it from the reported items.
 
 ---
 
@@ -579,6 +667,32 @@ func report(ctx context.Context) error {
 }
 ```
 
+### Server limits
+
+The server rejects a request with a name that is too long and silently cuts long descriptions.
+`pkg/gorp` has the limits as constants and helpers that shorten values the way the server counts them
+(UTF-16 code units, never splitting a character):
+
+```go
+name := gorp.Truncate(name, gorp.MaxItemNameLength)            // "…long name..."
+desc := gorp.Truncate(desc, gorp.MaxDescriptionLength)
+attrs := gorp.TruncateAttributes(attrs)                        // keys, values and the number of attributes
+id := gorp.BoundedID(uniqueID, gorp.MaxUniqueIDLength)         // "…prefix~1f3a9c0b7d2e4a68"
+```
+
+| Constant | Value | Over the limit |
+|----------|-------|----------------|
+| `MaxLaunchNameLength` | 256 | request fails with 400 |
+| `MaxItemNameLength` | 1024 | request fails with 400 |
+| `MaxDescriptionLength` | 2048 | the server keeps the first 2048 (ReportPortal 6) |
+| `MaxUniqueIDLength` | 1024 | request fails with 400 |
+| `MaxTestCaseIDLength` | 1024 | the server keeps the first 1011 and appends a hash of the rest |
+| `MaxAttributes` | 256 | request fails with 400 |
+| `MaxAttributeLength` | 128 | a convention of ReportPortal agents; the server cuts keys and values to 512 without an error |
+
+Use `BoundedID`, not `Truncate`, for identifiers: it ends the shortened ID with a hash of the whole ID, so
+two long IDs that start the same stay different and the same ID always gives the same result.
+
 ### Read client (launch queries)
 
 `Client` wraps the full generated OpenAPI client and adds higher-level helpers.
@@ -598,12 +712,89 @@ all, err := client.GetAllLaunchesByFilterString(ctx, "my_project",
     "filter.eq.name=smoke&filter.eq.status=FAILED")
 ```
 
+### Errors
+
+A failed API call returns a `*gorp.HTTPError`, whichever client made it. Its text has the request,
+the HTTP status and the server's explanation, e.g.
+`GET https://reportportal.example.com/api/v1/my_project/launch/42: 404 Not Found: Launch '42' not found. Did you use correct Launch ID? (error code 4041)`.
+
+```go
+_, _, err := client.LaunchAPI.GetLaunch(ctx, "42", "my_project").Execute()
+
+if errors.Is(err, gorp.ErrNotFound) { // also ErrUnauthorized, ErrForbidden, ErrNotAPIResponse
+    // no such launch
+}
+
+var httpErr *gorp.HTTPError
+if errors.As(err, &httpErr) {
+    // httpErr.StatusCode  404
+    // httpErr.ErrorCode   4041, the ReportPortal error code (0 if the body has none)
+    // httpErr.Message     the server's message, or the OAuth error_description for a 401
+    // httpErr.OAuthError  e.g. "invalid_token" for a rejected API key
+    // httpErr.Response    the raw response body
+}
+```
+
+Errors of the generated client (`client.LaunchAPI…`) also unwrap to `*openapi.GenericOpenAPIError`
+(`errors.As`), with the same `Body()`. Read the error code and message from `HTTPError`: `Model()` stays
+nil while the bundled API spec declares `errorCode` as a string, because the server sends a number. If you build an
+`openapi.APIClient` yourself, set `Configuration.ResponseMiddleware = gorp.OpenAPIErrorMiddleware`
+to get the same errors.
+
+The generated client has one response middleware slot, and `gorp.NewClient` puts
+`gorp.OpenAPIErrorMiddleware` there. Assigning your own middleware replaces it. To keep both, chain them:
+
+```go
+cfg := client.APIClient.GetConfig()
+cfg.ResponseMiddleware = gorp.ChainResponseMiddleware(
+    func(resp *http.Response, body []byte) error { // yours first: it sees failed responses too
+        slog.Debug("ReportPortal response", "status", resp.StatusCode, "url", resp.Request.URL.Path)
+        return nil
+    },
+    gorp.OpenAPIErrorMiddleware,
+)
+```
+
+The middlewares run in the given order and the first error is returned. Set it before the first request.
+
+A successful response with an HTML page (`Content-Type: text/html`) is an error on both clients,
+`errors.Is(err, gorp.ErrNotAPIResponse)`: the host or path points to the UI, a login page or another server.
+The generated client's operations that return files or reports instead of JSON (`GetLaunchReport`,
+`GetFile`, `DownloadAttachment`, exports, …) are exempt.
+
+With `gorp.WithPasswordOwnerGrantAuth`, a rejected token request is an `*gorp.HTTPError` as well: the
+request is the token endpoint, and the fields are filled from what it answered: `ErrorCode` and `Message`
+for a ReportPortal error body (ReportPortal 6: `4003`, `You do not have enough permissions. Bad credentials`),
+`OAuthError` and `Message` for an OAuth one (`invalid_grant`, `Bad credentials`). The same error also
+matches `*oauth2.RetrieveError` with `errors.As`. The sentinels apply to it too: with a wrong token URL
+`errors.Is(err, gorp.ErrNotFound)` is true for any call; `HTTPError.URL` tells which request failed.
+
 ### Authentication
 
 | Helper | Description |
 |--------|-------------|
 | `gorp.WithApiKeyAuth(ctx, apiKey)` | API key (user token) — recommended |
 | `gorp.WithPasswordOwnerGrantAuth(ctx, cfg, user, pass)` | OAuth2 resource-owner password grant |
+
+### Client options
+
+`NewClient` and `NewReportingClient` take optional settings after the authentication helper:
+
+```go
+client := gorp.NewReportingClient(host, project, gorp.WithApiKeyAuth(ctx, apiKey),
+    gorp.WithResponseMiddleware(func(resp *http.Response, body []byte) error {
+        slog.Debug("reportportal", "url", resp.Request.URL.Path, "status", resp.StatusCode)
+        return nil // an error returned here becomes the error of the call
+    }),
+)
+```
+
+| Option | Description |
+|--------|-------------|
+| `gorp.WithResponseMiddleware(fn)` | Called with every response and its body, before the client's own error handling. Middlewares are chained in the order they were added; the first error stops the chain |
+
+`gorp.ParseLaunchMode`, `gorp.ParseItemType` and `gorp.ParseStatus` convert user input (any case) to the
+typed values and report an unknown value with an error wrapping `gorp.ErrUnknownValue`.
 
 ### Full example
 
@@ -620,20 +811,21 @@ all, err := client.GetAllLaunchesByFilterString(ctx, "my_project",
 | `GORP_HOST` | `--host` | ReportPortal server URL |
 | `GORP_CONFIG` | `--config` | Configuration file to use instead of `~/.gorp` |
 | `LAUNCH_NAME` | `--launchName` | Launch name for `report test2json` |
-| `FILE` | `--file` | Input file for `report test2json` |
+| `FILE` | `--file` | Input file for `report test2json` and `report append` |
 | `LAUNCH_DESCRIPTION` | `--description` | Launch description for `report test2json` |
 | `LAUNCH_MODE` | `--mode` | Launch mode for `report test2json` (`DEFAULT` or `DEBUG`) |
 | `LAUNCH_STATUS` | `--launch-status` | `report test2json`: status to finish the launch with instead of the computed one |
 | `LAUNCH_RERUN` | `--rerun` | `report test2json`: rerun the latest launch with the same name |
 | `LAUNCH_RERUN_OF` | `--rerun-of` | `report test2json`: UUID of the launch to rerun |
 | `REPORT_EMPTY_PKG` | `--reportEmptyPkg` | Report packages with no tests |
-| `AGENT_NO_ANALYTICS` | | Any value turns off the anonymous usage event sent on a launch start (see [report test2json](#report-test2json)) |
+| `REPORT_RETRIES` | `--retries` | `report test2json` and `report append`: repeated runs of a test are retries (`true`) or separate items (`false`) |
+| `AGENT_NO_ANALYTICS` | | Any value turns off the anonymous usage event sent on a launch start by `report test2json` and `report start-launch` (see [report test2json](#report-test2json)) |
 | `SKIPPED_ISSUE` | `--skipped-issue` | Skipped tests are "To Investigate" (`true`) or "No Defect" (`false`) |
-| `LEGACY_TEST_ITEMS` | `--legacy-test-items` | Deprecated: report tests the old way (`TEST` items, subtests flat) |
+| `LEGACY_TEST_ITEMS` | `--legacy-test-items` | `report test2json` and `report append`, deprecated: report tests the old way (`TEST` items, subtests flat) |
 | `QUALITY_GATE_CHECK` | `--quality-gate-check` | Enable quality gate check after report |
 | `QUALITY_GATE_TIMEOUT` | `--quality-gate-timeout` | Quality gate poll timeout (e.g. `2m`) |
 | `QUALITY_GATE_CHECK_INTERVAL` | `--quality-gate-check-interval` | Quality gate poll interval (e.g. `5s`) |
-| `LAUNCH_UUID` | `--launch-uuid` | Launch UUID for report step commands and `quality-gate check` |
+| `LAUNCH_UUID` | `--launch-uuid` | Launch UUID for `report append`, the report step commands and `quality-gate check` |
 | `ITEM_UUID` | `--item-uuid` | Test item UUID for `report log` and `report finish-test` |
 | `PARENT_UUID` | `--parent-uuid` | Parent item UUID for `report start-test` |
 | `FILTER` | `--filter` | Raw filter for `launch list` |

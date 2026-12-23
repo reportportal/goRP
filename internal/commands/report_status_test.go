@@ -1,7 +1,6 @@
 package commands
 
 import (
-	"strings"
 	"testing"
 	"time"
 
@@ -64,7 +63,7 @@ func TestReportLaunch_SkippedTestWithoutIssueLeavesStatusToServer(t *testing.T) 
 	defer rec.mu.Unlock()
 	assert.NotContains(
 		t,
-		rec.launchEnd,
+		rec.launchFinish,
 		"status",
 		"the server computes FAILED from the skipped test",
 	)
@@ -95,7 +94,29 @@ func TestReportLaunch_SkippedSubtestFailsParent(t *testing.T) {
 	assert.NotContains(t, rec.finishOf(t, "bf/sub"), "status")
 }
 
-// failedTests is kept per package: a failed test in one package doesn't hide that another package
+// Legacy items are flat: a test is not the parent of its subtests in ReportPortal, so a skipped
+// subtest does not change the status of the test.
+func TestReportLaunch_LegacyItemsKeepParentStatus(t *testing.T) {
+	t.Parallel()
+
+	rec := runStatusReport(t,
+		func(file string) *cli.Command {
+			cmd := statusReportCmd(file, false, true)
+			require.NoError(t, cmd.Set("legacy-test-items", "true"))
+			return cmd
+		},
+		event("run", "TestA"),
+		event("run", "TestA/s"),
+		event("skip", "TestA/s"),
+		event("pass", "TestA"),
+		event("pass", ""),
+	)
+
+	assert.Equal(t, "SKIPPED", rec.finishOf(t, "TestA/s")["status"])
+	assert.Equal(t, "PASSED", rec.finishOf(t, "TestA")["status"])
+}
+
+// The test statuses are kept per package: a failed test in one package doesn't hide that another package
 // failed on its own.
 func TestReportLaunch_PackageFailuresArePerPackage(t *testing.T) {
 	t.Parallel()
@@ -133,7 +154,7 @@ func TestReportLaunch_EmptySkippedPackage(t *testing.T) {
 	assert.NotContains(t, rec.finishOf(t, "example/pkg"), "status")
 	rec.mu.Lock()
 	defer rec.mu.Unlock()
-	assert.NotContains(t, rec.launchEnd, "status")
+	assert.NotContains(t, rec.launchFinish, "status")
 }
 
 // A real Go 1.27 stream of a package that can't be built: the build events come first, without a time.
@@ -168,22 +189,25 @@ func TestReportLaunch_BuildFailureSuite(t *testing.T) {
 		"the launch starts at the first event with a time, got %v",
 		launchStart,
 	)
-	assert.NotContains(t, rec.launchEnd, "status")
+	assert.NotContains(t, rec.launchFinish, "status")
 
-	var logs string
+	// master's design: the build output is one ERROR log of the suite; the "[build failed]" frame
+	// arrives before the suite exists and is a log of the launch
+	var suiteLogs, launchLogs []string
 	for _, l := range rec.logs {
-		logs += l
+		switch l["itemUuid"] {
+		case suite.ID:
+			suiteLogs = append(suiteLogs, l["level"].(string)+" "+l["message"].(string))
+		case nil:
+			launchLogs = append(launchLogs, l["message"].(string))
+		default:
+			t.Errorf("log of an unexpected item: %v", l)
+		}
 	}
-	assert.Contains(t, logs, "undefined: undefined", "the build output is logged")
-	assert.Contains(t, logs, "[build failed]")
-	assert.NotContains(t, logs, `"itemUuid":""`)
-	assert.Equal(
-		t,
-		2,
-		strings.Count(logs, `"itemUuid":"`+suite.ID+`"`),
-		"both logs belong to the suite: %s",
-		logs,
-	)
+	assert.Equal(t, []string{
+		"ERROR # bf/bad [bf/bad.test]\nbad/bad_test.go:3:27: undefined: undefined\n",
+	}, suiteLogs, "the build output is logged to the suite")
+	assert.Equal(t, []string{"FAIL\tbf/bad [build failed]\n"}, launchLogs)
 }
 
 func TestReportLaunch_LaunchStatusFlag(t *testing.T) {
@@ -217,7 +241,7 @@ func TestReportLaunch_LaunchStatusFlag(t *testing.T) {
 			)
 			rec.mu.Lock()
 			defer rec.mu.Unlock()
-			assert.Equal(t, tt.wantStatus, rec.launchEnd["status"])
+			assert.Equal(t, tt.wantStatus, rec.launchFinish["status"])
 		})
 	}
 }

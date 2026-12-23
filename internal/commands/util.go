@@ -3,13 +3,16 @@ package commands
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/urfave/cli/v3"
 
+	gorppkg "github.com/reportportal/goRP/v6/pkg/gorp"
 	"github.com/reportportal/goRP/v6/pkg/openapi"
 )
 
@@ -60,6 +63,46 @@ func parseAttributes(attrArgs []string) []openapi.ItemAttributesRQ {
 	}
 
 	return attrs
+}
+
+// limitAttributes returns the user's attributes followed by the system ones, within the server's limits:
+// at most gorppkg.MaxAttributes in all (RPI-LIMIT-003), keys and values cut to gorppkg.MaxAttributeLength.
+// The system attributes are always kept; the user's attributes past the limit are dropped with a warning.
+func limitAttributes(user, system []openapi.ItemAttributesRQ) []openapi.ItemAttributesRQ {
+	if keep := max(gorppkg.MaxAttributes-len(system), 0); len(user) > keep {
+		slog.Warn(
+			"too many attributes, the ones past the limit are not sent",
+			"limit",
+			gorppkg.MaxAttributes,
+			"given",
+			len(user)+len(system),
+			"dropped",
+			len(user)-keep,
+		)
+		user = user[:keep]
+	}
+
+	// only the user's attributes are cut: the system ones are gorp's own and fit
+	return append(gorppkg.TruncateAttributes(slices.Clip(user)), system...)
+}
+
+// cutLaunchName cuts a launch name to what the server accepts (RPI-LIMIT-001).
+func cutLaunchName(name string) string {
+	return cutName("launch", name, gorppkg.MaxLaunchNameLength)
+}
+
+// cutItemName cuts a test item name to what the server accepts (RPI-LIMIT-001).
+func cutItemName(name string) string {
+	return cutName("item", name, gorppkg.MaxItemNameLength)
+}
+
+func cutName(kind, name string, limit int) string {
+	cut := gorppkg.Truncate(name, limit)
+	if cut != name {
+		slog.Debug("name cut to the server limit", "kind", kind, "limit", limit, "name", cut)
+	}
+
+	return cut
 }
 
 func checkStdinEmpty() error {

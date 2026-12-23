@@ -14,8 +14,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	gorppkg "github.com/reportportal/goRP/v5/pkg/gorp"
-	"github.com/reportportal/goRP/v5/pkg/openapi"
+	gorppkg "github.com/reportportal/goRP/v6/pkg/gorp"
+	"github.com/reportportal/goRP/v6/pkg/openapi"
 )
 
 // The fixtures in testdata/panic are real `go test -json -trimpath` output of Go 1.27.4:

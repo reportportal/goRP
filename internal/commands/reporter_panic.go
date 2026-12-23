@@ -5,8 +5,8 @@ import (
 	"regexp"
 	"strings"
 
-	gorppkg "github.com/reportportal/goRP/v5/pkg/gorp"
-	"github.com/reportportal/goRP/v5/pkg/openapi"
+	gorppkg "github.com/reportportal/goRP/v6/pkg/gorp"
+	"github.com/reportportal/goRP/v6/pkg/openapi"
 )
 
 // A panic or a runtime fatal error that ends the test binary ("panic: test timed out ..." too) is printed

@@ -111,7 +111,12 @@ func TestReportLaunch_BuildFailures(t *testing.T) {
 				assert.Equal(t, []string{wantLog}, rec.suiteErrorLogs(t, suite), suite)
 			}
 			assert.Len(t, rec.items, tc.wantItems)
-			assert.NotContains(t, rec.launchFinish, "status", "the server computes FAILED from the suites")
+			assert.NotContains(
+				t,
+				rec.launchFinish,
+				"status",
+				"the server computes FAILED from the suites",
+			)
 
 			// build events have no time: they must not become the start or the end of the launch
 			for name, body := range map[string]map[string]any{

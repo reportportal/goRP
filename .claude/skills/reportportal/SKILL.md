@@ -292,8 +292,8 @@ With `go test -count=N` or `gotestsum --rerun-fails --jsonfile` a test runs seve
 further run of a test without subtests is sent with `retry=true` and `retryOf` = the UUID of the run before it
 (always the latest one), so ReportPortal counts the test case once, with the status of its last run; earlier runs
 are its retries. Tests with subtests and package suites are containers: they are reported once, reused and
-finished again by every run; a suite finished again gets the status the server would compute from the last runs
-(the server does not compute it for an item finished again). The launch is `FAILED` when the last run of a test
+finished again by every run; a suite finished again gets its status sent explicitly, as before: what the server
+would compute from the last runs. The launch is `FAILED` when the last run of a test
 or package failed (`-count=N` with a failed run: `FAILED`; gotestsum rerun that passes: `PASSED`). Statistics differ from older gorp versions,
 where `-count=3` of 10 tests gave `total 30` instead of `total 10`; `--retries=false` restores that.
 

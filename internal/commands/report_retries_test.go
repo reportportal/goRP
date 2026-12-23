@@ -110,7 +110,12 @@ func TestReportLaunch_CountRunsAreRetries(t *testing.T) {
 		assert.Equal(t, []string{"FAILED"}, rec.finishStatuses[suite[0].ID],
 			"go test fails the package when one of the runs failed, while the latest runs of its tests "+
 				"passed: a failure of the package itself")
-		assert.NotContains(t, rec.launchFinish, "status", "the server computes FAILED from the suite")
+		assert.NotContains(
+			t,
+			rec.launchFinish,
+			"status",
+			"the server computes FAILED from the suite",
+		)
 	}
 }
 
@@ -142,8 +147,8 @@ func TestReportLaunch_GotestsumRerunsAreRetries(t *testing.T) {
 
 		// the package ran three times: the first run failed because of its tests (the server
 		// computes the status), the rerun of TestFlaky passed while TestTable was still failed, the
-		// rerun of TestTable passed. The server does not compute the status of an item that is
-		// finished again, so the reruns send the status it would compute from the latest runs.
+		// rerun of TestTable passed. A suite finished again gets its status sent explicitly, as
+		// before: what the server would compute from the latest runs.
 		suite := rec.runs(retriesFlaky)
 		require.Len(t, suite, 1, "the suite of a package that runs again is reused")
 		assert.Equal(t, []string{"", "FAILED", "PASSED"}, rec.finishStatuses[suite[0].ID])
@@ -173,6 +178,14 @@ func TestReportLaunch_RetriesDisabled(t *testing.T) {
 	require.Len(t, suite, 1)
 	assert.Equal(t, []string{"", "FAILED", "FAILED"}, rec.finishStatuses[suite[0].ID],
 		"the suite is finished again by every run of the package, and it keeps the failed runs")
+
+	// with --reportEmptyPkg every run of the package starts a suite of its own: none is finished again
+	rec = reportRetries(t, "gotestsum.jsonl", false, true)
+	suite = rec.runs(retriesFlaky)
+	require.Len(t, suite, 3)
+	for _, run := range suite {
+		assert.Equal(t, []string{""}, rec.finishStatuses[run.ID], "the server computes it")
+	}
 }
 
 // An import path can be the prefix of another one. The failed test of a nested package must not fail

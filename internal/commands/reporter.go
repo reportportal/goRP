@@ -141,9 +141,9 @@ type reporter struct {
 	retries bool
 	// containers are the tests that had subtests in one of their runs
 	containers map[string]bool
-	// suiteStatuses are the statuses of the suites after their latest finish, by package: the one that
-	// was sent, or the one the server computes from the tests. A suite is finished again for every run
-	// of its package, and the server does not compute the status of an item that is finished again.
+	// suiteStatuses are the statuses of the suites after their latest finish, by item ID: the one that
+	// was sent, or the one the server computes from the tests. A reused suite is finished again for
+	// every run of its package, and then gets its status sent explicitly (see suiteStatus).
 	suiteStatuses map[string]gorppkg.Status
 	// testStatuses are the statuses the latest runs of the tests were finished with
 	testStatuses map[testKey]gorppkg.Status
@@ -868,17 +868,19 @@ func (r *reporter) testStatus(status gorppkg.Status, ev *testEvent) gorppkg.Stat
 // suiteStatus is the status to finish the suite of a package with; empty lets ReportPortal compute it
 // from the tests (RPI-STATUS-008). A failure of the package itself, which its tests do not show (a build
 // failure, a failure with no failed test: TestMain, a panic in init, a test binary that exits), is sent
-// as FAILED. A suite that is finished again for another run of its package gets the status the server
-// would compute, as it does not compute it again: from the latest runs of the tests with retries, and
-// without retries, where the earlier runs stay counted items, FAILED once it was FAILED.
-func (r *reporter) suiteStatus(pkg string, ownFailure bool) gorppkg.Status {
-	previous, finishedBefore := r.suiteStatuses[pkg]
+// as FAILED. A suite that is reused and finished again for another run of its package gets the status
+// the server would compute sent explicitly, as before, since the server's computation for an item that
+// is finished again is not relied on: from the latest runs of the tests with retries, and without
+// retries, where the earlier runs stay counted items, FAILED once it was FAILED.
+func (r *reporter) suiteStatus(id, pkg string, ownFailure bool) gorppkg.Status {
+	previous, finishedBefore := r.suiteStatuses[id]
+	notPassed := func(s gorppkg.Status) bool { return s != gorppkg.Statuses.Passed }
 	computed := gorppkg.Statuses.Passed
 	if ownFailure || (!r.retries && previous == gorppkg.Statuses.Failed) ||
-		r.hasTestWithStatus(pkg, func(s gorppkg.Status) bool { return s != gorppkg.Statuses.Passed }) {
+		r.hasTestWithStatus(pkg, notPassed) {
 		computed = gorppkg.Statuses.Failed
 	}
-	r.suiteStatuses[pkg] = computed
+	r.suiteStatuses[id] = computed
 	if ownFailure || finishedBefore {
 		return computed
 	}
@@ -886,8 +888,9 @@ func (r *reporter) suiteStatus(pkg string, ownFailure bool) gorppkg.Status {
 }
 
 func (r *reporter) finishSuite(ev *testEvent, status gorppkg.Status) error {
-	ownFailure := status == gorppkg.Statuses.Failed && (ev.FailedBuild != "" ||
-		!r.hasTestWithStatus(ev.Package, func(s gorppkg.Status) bool { return s == gorppkg.Statuses.Failed }))
+	failed := func(s gorppkg.Status) bool { return s == gorppkg.Statuses.Failed }
+	ownFailure := status == gorppkg.Statuses.Failed &&
+		(ev.FailedBuild != "" || !r.hasTestWithStatus(ev.Package, failed))
 	suiteID, found := r.suites[ev.Package]
 	if !found {
 		switch {
@@ -911,5 +914,5 @@ func (r *reporter) finishSuite(ev *testEvent, status gorppkg.Status) error {
 		r.logBuildFailure(ev, suiteID)
 	}
 
-	return r.finishItem(r.ctx, suiteID, ev.Time, r.suiteStatus(ev.Package, ownFailure))
+	return r.finishItem(r.ctx, suiteID, ev.Time, r.suiteStatus(suiteID, ev.Package, ownFailure))
 }

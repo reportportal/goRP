@@ -321,10 +321,10 @@ retries (with their logs).
 - The launch is `FAILED` when the last run of a test or of a package failed. For `go test -count=N` a failed run
   fails the package while the last run of every test may have passed: the package failed on its own, its suite is
   finished `FAILED`, and so is the launch. For gotestsum a rerun that passes makes the package pass, so the launch
-  is `PASSED`, like gotestsum's own exit code. ReportPortal does not compute the status of an item that is finished
-  again, so a suite finished again by a later run of its package gets the status the server would compute: `FAILED`
-  if the last run of one of its tests is not `PASSED` or the package failed on its own, otherwise `PASSED` (with
-  `--retries=false` the earlier runs stay counted items, and a `FAILED` suite stays `FAILED`).
+  is `PASSED`, like gotestsum's own exit code. A suite that is finished again by a later run of its package gets
+  its status sent explicitly, as before, with what the server would compute: `FAILED` if the last run of one of its
+  tests is not `PASSED` or the package failed on its own, otherwise `PASSED` (with `--retries=false` the earlier
+  runs stay counted items, and a `FAILED` suite stays `FAILED`).
 - **This changes the statistics for `-count=N`.** Before, every run was a separate item: `-count=3` of 10 tests
   gave `total 30`. Now it gives `total 10`, each with two retries, and a test that failed in an earlier run and
   passed in the last one is counted as passed. To find flaky tests, look for items with retries; to count every

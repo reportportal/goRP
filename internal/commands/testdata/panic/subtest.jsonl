@@ -1,0 +1,32 @@
+{"Time":"2026-12-14T14:56:47.257358-05:00","Action":"start","Package":"example.com/pan"}
+{"Time":"2026-12-14T14:56:47.398185-05:00","Action":"run","Package":"example.com/pan","Test":"TestParent"}
+{"Time":"2026-12-14T14:56:47.398247-05:00","Action":"output","Package":"example.com/pan","Test":"TestParent","Output":"=== RUN   TestParent\n","OutputType":"frame"}
+{"Time":"2026-12-14T14:56:47.398295-05:00","Action":"run","Package":"example.com/pan","Test":"TestParent/ok"}
+{"Time":"2026-12-14T14:56:47.3983-05:00","Action":"output","Package":"example.com/pan","Test":"TestParent/ok","Output":"=== RUN   TestParent/ok\n","OutputType":"frame"}
+{"Time":"2026-12-14T14:56:47.398308-05:00","Action":"output","Package":"example.com/pan","Test":"TestParent/ok","Output":"    pan_test.go:6: fine\n"}
+{"Time":"2026-12-14T14:56:47.398319-05:00","Action":"output","Package":"example.com/pan","Test":"TestParent/ok","Output":"--- PASS: TestParent/ok (0.00s)\n","OutputType":"frame"}
+{"Time":"2026-12-14T14:56:47.398328-05:00","Action":"pass","Package":"example.com/pan","Test":"TestParent/ok","Elapsed":0}
+{"Time":"2026-12-14T14:56:47.398335-05:00","Action":"run","Package":"example.com/pan","Test":"TestParent/boom"}
+{"Time":"2026-12-14T14:56:47.398338-05:00","Action":"output","Package":"example.com/pan","Test":"TestParent/boom","Output":"=== RUN   TestParent/boom\n","OutputType":"frame"}
+{"Time":"2026-12-14T14:56:47.398342-05:00","Action":"output","Package":"example.com/pan","Test":"TestParent/boom","Output":"    pan_test.go:8: before\n"}
+{"Time":"2026-12-14T14:56:47.398345-05:00","Action":"output","Package":"example.com/pan","Test":"TestParent/boom","Output":"--- FAIL: TestParent/boom (0.00s)\n","OutputType":"frame"}
+{"Time":"2026-12-14T14:56:47.398349-05:00","Action":"fail","Package":"example.com/pan","Test":"TestParent/boom","Elapsed":0}
+{"Time":"2026-12-14T14:56:47.398353-05:00","Action":"output","Package":"example.com/pan","Test":"TestParent","Output":"--- FAIL: TestParent (0.00s)\n","OutputType":"frame"}
+{"Time":"2026-12-14T14:56:47.400756-05:00","Action":"output","Package":"example.com/pan","Test":"TestParent","Output":"panic: showcase: unexpected error [recovered, repanicked]\n"}
+{"Time":"2026-12-14T14:56:47.400786-05:00","Action":"output","Package":"example.com/pan","Test":"TestParent","Output":"\n"}
+{"Time":"2026-12-14T14:56:47.400791-05:00","Action":"output","Package":"example.com/pan","Test":"TestParent","Output":"goroutine 36 [running]:\n"}
+{"Time":"2026-12-14T14:56:47.400795-05:00","Action":"output","Package":"example.com/pan","Test":"TestParent","Output":"testing.tRunner.func1.2({0x100fffb38, 0x100fd43f0})\n"}
+{"Time":"2026-12-14T14:56:47.4008-05:00","Action":"output","Package":"example.com/pan","Test":"TestParent","Output":"\ttesting/testing.go:2125 +0x1a0\n"}
+{"Time":"2026-12-14T14:56:47.400804-05:00","Action":"output","Package":"example.com/pan","Test":"TestParent","Output":"testing.tRunner.func1()\n"}
+{"Time":"2026-12-14T14:56:47.400813-05:00","Action":"output","Package":"example.com/pan","Test":"TestParent","Output":"\ttesting/testing.go:2128 +0x2c8\n"}
+{"Time":"2026-12-14T14:56:47.400817-05:00","Action":"output","Package":"example.com/pan","Test":"TestParent","Output":"panic({0x100fffb38?, 0x100fd43f0?})\n"}
+{"Time":"2026-12-14T14:56:47.400821-05:00","Action":"output","Package":"example.com/pan","Test":"TestParent","Output":"\truntime/panic.go:859 +0x120\n"}
+{"Time":"2026-12-14T14:56:47.400831-05:00","Action":"output","Package":"example.com/pan","Test":"TestParent","Output":"example.com/pan.TestParent.func2(0x5ab785a506c8?)\n"}
+{"Time":"2026-12-14T14:56:47.400835-05:00","Action":"output","Package":"example.com/pan","Test":"TestParent","Output":"\texample.com/pan/pan_test.go:9 +0x54\n"}
+{"Time":"2026-12-14T14:56:47.40084-05:00","Action":"output","Package":"example.com/pan","Test":"TestParent","Output":"testing.tRunner(0x5ab785a506c8, 0x10101f7e0)\n"}
+{"Time":"2026-12-14T14:56:47.400843-05:00","Action":"output","Package":"example.com/pan","Test":"TestParent","Output":"\ttesting/testing.go:2195 +0xc4\n"}
+{"Time":"2026-12-14T14:56:47.400847-05:00","Action":"output","Package":"example.com/pan","Test":"TestParent","Output":"created by testing.(*T).Run in goroutine 34\n"}
+{"Time":"2026-12-14T14:56:47.400865-05:00","Action":"output","Package":"example.com/pan","Test":"TestParent","Output":"\ttesting/testing.go:2260 +0x3b8\n"}
+{"Time":"2026-12-14T14:56:47.401247-05:00","Action":"fail","Package":"example.com/pan","Test":"TestParent","Elapsed":0}
+{"Time":"2026-12-14T14:56:47.401255-05:00","Action":"output","Package":"example.com/pan","Output":"FAIL\texample.com/pan\t0.144s\n","OutputType":"frame"}
+{"Time":"2026-12-14T14:56:47.401263-05:00","Action":"fail","Package":"example.com/pan","Elapsed":0.144}

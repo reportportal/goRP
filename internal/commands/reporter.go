@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	gorppkg "github.com/reportportal/goRP/v5/pkg/gorp"
-	"github.com/reportportal/goRP/v5/pkg/openapi"
+	gorppkg "github.com/reportportal/goRP/v6/pkg/gorp"
+	"github.com/reportportal/goRP/v6/pkg/openapi"
 )
 
 // The log batching of the reporter, set explicitly so that the load on the server does not change with
@@ -174,8 +174,6 @@ type reporter struct {
 	reportEmpty bool
 	// skippedIssue keeps skipped tests "To Investigate" (true, ReportPortal's default) or marks them "No Defect"
 	skippedIssue bool
-	// legacyItems reports tests as before: TEST items, subtests flat under the package suite (deprecated)
-	legacyItems bool
 	// launchLink is the UI link of the finished launch, as returned by ReportPortal
 	launchLink  string
 	description string
@@ -211,7 +209,6 @@ type reporter struct {
 type reporterOptions struct {
 	reportEmpty  bool
 	skippedIssue bool
-	legacyItems  bool
 	agentVersion string
 	attributes   []string
 	description  string
@@ -267,7 +264,6 @@ func newReporter(
 		rerun:        opts.rerun || opts.rerunOf != "",
 		rerunOf:      opts.rerunOf,
 		agentVersion: opts.agentVersion,
-		legacyItems:  opts.legacyItems,
 	}
 	if r.mode == "" {
 		r.mode = gorppkg.LaunchModes.Default
@@ -275,10 +271,6 @@ func newReporter(
 	if opts.existing != nil {
 		r.existing = opts.existing
 		r.launchUUID = opts.existing.UUID
-	}
-	if opts.legacyItems {
-		slog.Warn("--legacy-test-items is deprecated and will be removed in v6: " +
-			"ReportPortal shows no statistics for TEST items")
 	}
 
 	return r
@@ -634,12 +626,6 @@ func (r *reporter) startTest(ev *testEvent) error {
 
 	// parentTest is the test the item is reported under
 	parentTest := subtestOf
-	itemType := gorppkg.TestItemTypes.Step
-	if r.legacyItems {
-		// as before: every test, subtests included, is a TEST under the package suite, named by its full
-		// name. No test is a container then: a test with subtests that runs again is a retry like any other.
-		parentTest, name, itemType = "", ev.Test, gorppkg.TestItemTypes.Test
-	}
 	parentID := r.tests[parentTest]
 	if parentTest == "" {
 		suiteID, found := r.suites[ev.Package]
@@ -668,7 +654,7 @@ func (r *reporter) startTest(ev *testEvent) error {
 		UniqueId:   openapi.PtrString(testID),
 		CodeRef:    openapi.PtrString(testID),
 		TestCaseId: openapi.PtrString(testID),
-		Type:       string(itemType),
+		Type:       string(gorppkg.TestItemTypes.Step),
 		Retry:      openapi.PtrBool(false),
 		Parameters: parameters,
 	}

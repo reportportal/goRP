@@ -108,8 +108,8 @@ func TestReportLaunch_CountRunsAreRetries(t *testing.T) {
 		suite := rec.runs(retriesFlaky)
 		require.Len(t, suite, 1)
 		assert.Equal(t, []string{"FAILED"}, rec.finishStatuses[suite[0].ID],
-			"go test fails the package when one of the runs failed, while the latest runs of its tests "+
-				"passed: a failure of the package itself")
+			"go test fails the package when one of the runs failed, while the latest "+
+				"runs of its tests passed: a failure of the package itself")
 		assert.NotContains(
 			t,
 			rec.launchFinish,

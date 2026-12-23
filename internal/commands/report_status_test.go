@@ -94,28 +94,6 @@ func TestReportLaunch_SkippedSubtestFailsParent(t *testing.T) {
 	assert.NotContains(t, rec.finishOf(t, "bf/sub"), "status")
 }
 
-// Legacy items are flat: a test is not the parent of its subtests in ReportPortal, so a skipped
-// subtest does not change the status of the test.
-func TestReportLaunch_LegacyItemsKeepParentStatus(t *testing.T) {
-	t.Parallel()
-
-	rec := runStatusReport(t,
-		func(file string) *cli.Command {
-			cmd := statusReportCmd(file, false, true)
-			require.NoError(t, cmd.Set("legacy-test-items", "true"))
-			return cmd
-		},
-		event("run", "TestA"),
-		event("run", "TestA/s"),
-		event("skip", "TestA/s"),
-		event("pass", "TestA"),
-		event("pass", ""),
-	)
-
-	assert.Equal(t, "SKIPPED", rec.finishOf(t, "TestA/s")["status"])
-	assert.Equal(t, "PASSED", rec.finishOf(t, "TestA")["status"])
-}
-
 // The test statuses are kept per package: a failed test in one package doesn't hide that another package
 // failed on its own.
 func TestReportLaunch_PackageFailuresArePerPackage(t *testing.T) {

@@ -124,6 +124,7 @@ func (r *reporter) closePanic() {
 	if itemUUID := r.logItemUUID(b.first); itemUUID != "" {
 		rq.ItemUuid = openapi.PtrString(itemUUID)
 	}
-	r.logs = append(r.logs, rq)
-	r.flushLogs(false)
+	// the log before the block goes first
+	r.releasePendingLog()
+	r.addLog(rq)
 }

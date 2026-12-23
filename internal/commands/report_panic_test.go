@@ -311,7 +311,7 @@ func TestReporterLog_PanicBlock(t *testing.T) {
 
 	t.Run("closed by output of another test", func(t *testing.T) {
 		t.Parallel()
-		rep := newTestReporter()
+		rep, rec := newTestReporter(t)
 		rep.log(outputEvent("panic: boom\n", ""))
 		rep.log(outputEvent("goroutine 1 [running]:\n", ""))
 		other := outputEvent("hello\n", "")
@@ -319,62 +319,69 @@ func TestReporterLog_PanicBlock(t *testing.T) {
 		rep.log(other)
 		rep.log(outputEvent("plain line\n", ""))
 
-		require.Len(t, rep.logs, 3)
-		assert.Equal(t, gorppkg.LogLevelError, rep.logs[0].GetLevel())
-		assert.Equal(t, "panic: boom\ngoroutine 1 [running]:\n", rep.logs[0].GetMessage())
-		assert.Equal(t, gorppkg.LogLevelInfo, rep.logs[1].GetLevel())
-		assert.Equal(t, gorppkg.LogLevelInfo, rep.logs[2].GetLevel())
+		logs := sentLogs(t, rep, rec)
+		require.Len(t, logs, 3)
+		assert.Equal(t, gorppkg.LogLevelError, logs[0]["level"])
+		assert.Equal(t, "panic: boom\ngoroutine 1 [running]:\n", logs[0]["message"])
+		assert.Equal(t, gorppkg.LogLevelInfo, logs[1]["level"])
+		assert.Equal(t, gorppkg.LogLevelInfo, logs[2]["level"])
 	})
 
 	t.Run("closed by a frame", func(t *testing.T) {
 		t.Parallel()
-		rep := newTestReporter()
+		rep, rec := newTestReporter(t)
 		rep.log(outputEvent("panic: boom\n", ""))
 		rep.log(outputEvent("goroutine 1 [running]:\n", ""))
 		rep.log(outputEvent("FAIL\tpkg\t0.1s\n", testOutputTypeFrame))
 
-		require.Len(t, rep.logs, 2)
-		assert.Equal(t, "panic: boom\ngoroutine 1 [running]:\n", rep.logs[0].GetMessage())
-		assert.Equal(t, gorppkg.LogLevelInfo, rep.logs[1].GetLevel())
+		logs := sentLogs(t, rep, rec)
+		require.Len(t, logs, 2)
+		assert.Equal(t, "panic: boom\ngoroutine 1 [running]:\n", logs[0]["message"])
+		assert.Equal(t, gorppkg.LogLevelInfo, logs[1]["level"])
 	})
 
 	t.Run("held until closed", func(t *testing.T) {
 		t.Parallel()
-		rep := newTestReporter()
+		rep, rec := newTestReporter(t)
 		rep.log(outputEvent("panic: boom\n", ""))
 		rep.log(outputEvent("goroutine 1 [running]:\n", ""))
-		require.Empty(t, rep.logs)
+		require.NotNil(t, rep.panic)
+		require.Nil(t, rep.pendingLog)
 		rep.closePanic()
-		require.Len(t, rep.logs, 1)
-		assert.Equal(t, gorppkg.LogLevelError, rep.logs[0].GetLevel())
+
+		logs := sentLogs(t, rep, rec)
+		require.Len(t, logs, 1)
+		assert.Equal(t, gorppkg.LogLevelError, logs[0]["level"])
 	})
 
 	t.Run("without a trace the lines are logged as usual", func(t *testing.T) {
 		t.Parallel()
-		rep := newTestReporter()
+		rep, rec := newTestReporter(t)
 		rep.log(outputEvent("panic: just text\n", ""))
 		rep.log(outputEvent("\tindented\n", ""))
 		rep.closePanic()
 
 		// exactly what the pre-existing tab merge does with the two lines
-		require.Len(t, rep.logs, 1)
-		assert.Equal(t, "panic: just text\n\n\tindented\n", rep.logs[0].GetMessage())
+		logs := sentLogs(t, rep, rec)
+		require.Len(t, logs, 1)
+		assert.Equal(t, "panic: just text\n\n\tindented\n", logs[0]["message"])
 	})
 
 	t.Run("t.Log mentioning panic stays INFO", func(t *testing.T) {
 		t.Parallel()
-		rep := newTestReporter()
+		rep, rec := newTestReporter(t)
 		rep.log(outputEvent("    x_test.go:3: panic: not one\n", ""))
 		rep.log(outputEvent("plain line\n", ""))
 
-		require.Len(t, rep.logs, 2)
-		assert.Equal(t, gorppkg.LogLevelInfo, rep.logs[0].GetLevel())
-		assert.Equal(t, gorppkg.LogLevelInfo, rep.logs[1].GetLevel())
+		logs := sentLogs(t, rep, rec)
+		require.Len(t, logs, 2)
+		assert.Equal(t, gorppkg.LogLevelInfo, logs[0]["level"])
+		assert.Equal(t, gorppkg.LogLevelInfo, logs[1]["level"])
 	})
 
 	t.Run("a huge trace is cut with a marker", func(t *testing.T) {
 		t.Parallel()
-		rep := newTestReporter()
+		rep, rec := newTestReporter(t)
 		rep.log(outputEvent("panic: boom\n", ""))
 		rep.log(outputEvent("goroutine 1 [running]:\n", ""))
 		frame := strings.Repeat("x", 1023) + "\n"
@@ -384,8 +391,9 @@ func TestReporterLog_PanicBlock(t *testing.T) {
 		}
 		rep.closePanic()
 
-		require.Len(t, rep.logs, 1)
-		msg := rep.logs[0].GetMessage()
+		logs := sentLogs(t, rep, rec)
+		require.Len(t, logs, 1)
+		msg, _ := logs[0]["message"].(string)
 		assert.LessOrEqual(t, len(msg), maxPanicLogSize+100)
 		assert.True(t, strings.HasPrefix(msg, "panic: boom\ngoroutine 1 [running]:\n"))
 		assert.Regexp(t, `\n\.\.\. \[\d+ bytes of the output omitted\]\n$`, msg)
@@ -393,23 +401,17 @@ func TestReporterLog_PanicBlock(t *testing.T) {
 
 	t.Run("a long text without a trace is released as INFO", func(t *testing.T) {
 		t.Parallel()
-		rep := newTestReporter()
-		rep.logsBatchSize = 1 << 30
+		rep, rec := newTestReporter(t)
 		rep.log(outputEvent("panic: just text\n", ""))
 		line := strings.Repeat("y", 1023) + "\n"
 		for range maxPanicLogSize/len(line) + 1 {
 			rep.log(outputEvent(line, ""))
 		}
 		assert.Nil(t, rep.panic, "the block is closed once it is too big to be a crash header")
-		assert.NotEmpty(t, rep.logs)
-		assert.Empty(t, errorLogs(derefLogs(rep.logs)))
+		logs := sentLogs(t, rep, rec)
+		assert.NotEmpty(t, logs)
+		for _, l := range logs {
+			assert.NotEqual(t, gorppkg.LogLevelError, l["level"])
+		}
 	})
-}
-
-func derefLogs(logs []*openapi.SaveLogRQ) []openapi.SaveLogRQ {
-	out := make([]openapi.SaveLogRQ, 0, len(logs))
-	for _, l := range logs {
-		out = append(out, *l)
-	}
-	return out
 }

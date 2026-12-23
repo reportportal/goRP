@@ -13,7 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/urfave/cli/v3"
 
-	gorppkg "github.com/reportportal/goRP/v5/pkg/gorp"
+	gorppkg "github.com/reportportal/goRP/v6/pkg/gorp"
 )
 
 // TestMain turns the usage analytics off: no test may reach Google Analytics. The tests of the event

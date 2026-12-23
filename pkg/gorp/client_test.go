@@ -8,7 +8,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 
-	"github.com/reportportal/goRP/v5/pkg/openapi"
+	"github.com/reportportal/goRP/v6/pkg/openapi"
 )
 
 func TestCreateRPClient(t *testing.T) {

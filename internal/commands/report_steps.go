@@ -13,8 +13,8 @@ import (
 
 	"github.com/urfave/cli/v3"
 
-	gorppkg "github.com/reportportal/goRP/v5/pkg/gorp"
-	"github.com/reportportal/goRP/v5/pkg/openapi"
+	gorppkg "github.com/reportportal/goRP/v6/pkg/gorp"
+	"github.com/reportportal/goRP/v6/pkg/openapi"
 )
 
 var (

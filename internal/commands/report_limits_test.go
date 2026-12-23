@@ -20,7 +20,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/urfave/cli/v3"
 
-	gorppkg "github.com/reportportal/goRP/v5/pkg/gorp"
+	gorppkg "github.com/reportportal/goRP/v6/pkg/gorp"
 )
 
 // startBodies records the start and finish requests of launches and items, decoded.

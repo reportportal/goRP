@@ -9,7 +9,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	gorppkg "github.com/reportportal/goRP/v5/pkg/gorp"
+	gorppkg "github.com/reportportal/goRP/v6/pkg/gorp"
 )
 
 // newTestReporter is a reporter with a started launch and test; the logs it sends are recorded by the

@@ -16008,59 +16008,6 @@ paths:
       summary: Get logs by filter
       tags:
       - Log
-  /v1/{projectKey}/log/uuid/{logId}:
-    get:
-      deprecated: true
-      operationId: getLogByUuid
-      parameters:
-      - explode: false
-        in: path
-        name: logId
-        required: true
-        schema:
-          type: string
-        style: simple
-      - explode: false
-        in: path
-        name: projectKey
-        required: true
-        schema:
-          type: string
-        style: simple
-      responses:
-        "401":
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/saveAnalyticsSettings_1_401_response"
-          description: Unauthorized
-        "500":
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/com.epam.reportportal.base.infrastructure.rules.exception.ErrorRS"
-          description: Internal Server Error
-        "403":
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/com.epam.reportportal.base.infrastructure.rules.exception.ErrorRS"
-          description: Forbidden
-        "400":
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/com.epam.reportportal.base.infrastructure.rules.exception.ErrorRS"
-          description: Bad Request
-        "200":
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/com.epam.reportportal.base.model.log.LogResource"
-          description: OK
-      summary: Get log by UUID (Will be removed in version 6.0)
-      tags:
-      - Log
   /v1/{projectKey}/log/nested/{parentId}:
     get:
       operationId: getNestedItems

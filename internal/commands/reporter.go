@@ -102,7 +102,6 @@ type reporter struct {
 	client     *gorppkg.ReportingClient
 	launchName string
 	launchUUID string
-	failed     bool
 	// openItems are the started, not yet finished items (suites and tests) in start order
 	openItems        []string
 	launchAttributes []openapi.ItemAttributesRQ
@@ -140,9 +139,15 @@ type reporter struct {
 	retries bool
 	// containers are the tests that had subtests in one of their runs
 	containers map[string]bool
-	// failedTests and failedPackages tell whether the latest run of a test or a package failed
-	failedTests    map[testKey]bool
-	failedPackages map[string]bool
+	// suiteStatuses are the statuses of the suites after their latest finish, by item ID: the one that
+	// was sent, or the one the server computes from the tests. A reused suite is finished again for
+	// every run of its package, and then gets its status sent explicitly (see suiteStatus).
+	suiteStatuses map[string]gorppkg.Status
+	// testStatuses are the statuses the latest runs of the tests were finished with
+	testStatuses map[testKey]gorppkg.Status
+	// launchStatus is the status the launch is finished with (--launch-status); empty lets ReportPortal
+	// compute it
+	launchStatus gorppkg.Status
 	// buildOutput is the compiler (or vet) output of the builds, by the ImportPath of the build. It is
 	// reported when a package fails because of that build; several packages can fail because of one.
 	buildOutput map[string][]string
@@ -169,6 +174,8 @@ type reporterOptions struct {
 	existing *gorppkg.LaunchInfo
 	// retries reports repeated runs of a test as retries
 	retries bool
+	// launchStatus is the status the launch is finished with; empty lets ReportPortal compute it
+	launchStatus gorppkg.Status
 }
 
 func newReporter(
@@ -195,8 +202,9 @@ func newReporter(
 		retries:          opts.retries,
 		containers:       map[string]bool{},
 		parameters:       map[string][]testParameter{},
-		failedTests:      map[testKey]bool{},
-		failedPackages:   map[string]bool{},
+		suiteStatuses:    map[string]gorppkg.Status{},
+		testStatuses:     map[testKey]gorppkg.Status{},
+		launchStatus:     opts.launchStatus,
 		logs: gorppkg.NewLogBatcher(ctx, client, gorppkg.LogBatcherOptions{
 			MaxEntries:  logsBatchSize,
 			MaxInFlight: maxLogBatchesInFlight,
@@ -301,13 +309,11 @@ func (r *reporter) receive() error {
 		return fmt.Errorf("reporting logs: %w", err)
 	}
 
-	// finish launch if started; a launch appended to is finished by whoever started it
+	// finish launch if started; a launch appended to is finished by whoever started it. It is finished
+	// without a status, unless the user forces one: ReportPortal computes it from the items, FAILED as
+	// soon as one of them is not PASSED (a failed or skipped test, a package that failed)
 	if r.started && r.existing == nil {
-		status := gorppkg.Statuses.Passed
-		if r.launchFailed() {
-			status = gorppkg.Statuses.Failed
-		}
-		if err := r.finishLaunch(r.ctx, status, prevEventTime); err != nil {
+		if err := r.finishLaunch(r.ctx, r.launchStatus, prevEventTime); err != nil {
 			return err
 		}
 	}
@@ -376,26 +382,6 @@ func (r *reporter) begin(startTime time.Time) error {
 	return nil
 }
 
-// launchFailed decides the status of the launch. A failure that a later run of the same test or
-// package has turned into a success (gotestsum --rerun-fails) does not fail the launch, as it does
-// not fail the test run. Without retries every run is reported on its own, and any failure counts.
-func (r *reporter) launchFailed() bool {
-	if !r.retries {
-		return r.failed
-	}
-	for _, failed := range r.failedTests {
-		if failed {
-			return true
-		}
-	}
-	for _, failed := range r.failedPackages {
-		if failed {
-			return true
-		}
-	}
-	return false
-}
-
 // testKey names a test by its package and its name in the package. The two are kept apart: an import
 // path can be the prefix of another ("m/a" and "m/a/b"), so the tests of a package cannot be told from
 // the joined name.
@@ -403,11 +389,26 @@ type testKey struct {
 	pkg, test string
 }
 
-// hasFailedTest reports whether the latest run of a test of the package failed. With a parent, only
-// its subtests count.
-func (r *reporter) hasFailedTest(pkg, parent string) bool {
-	for key, failed := range r.failedTests {
-		if failed && key.pkg == pkg && (parent == "" || strings.HasPrefix(key.test, parent+"/")) {
+// hasTestWithStatus reports whether the latest run of a test of the package was finished with a status
+// that matches.
+func (r *reporter) hasTestWithStatus(pkg string, match func(gorppkg.Status) bool) bool {
+	for key, status := range r.testStatuses {
+		if key.pkg == pkg && match(status) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasNotPassedSubtest reports whether the latest run of a direct subtest of the test (package-qualified,
+// as in r.tests) was finished with another status than PASSED.
+func (r *reporter) hasNotPassedSubtest(pkg, test string) bool {
+	for child, parent := range r.parents {
+		if parent != test {
+			continue
+		}
+		status, finished := r.testStatuses[testKey{pkg, strings.TrimPrefix(child, pkg+"/")}]
+		if finished && status != gorppkg.Statuses.Passed {
 			return true
 		}
 	}
@@ -764,15 +765,17 @@ func (r *reporter) waitAnalytics() {
 	}
 }
 
+// finishLaunch finishes the launch; an empty status lets ReportPortal compute it from the items.
 func (r *reporter) finishLaunch(
 	ctx context.Context,
 	status gorppkg.Status,
 	endTime time.Time,
 ) error {
-	rs, err := r.client.FinishLaunch(ctx, r.launchUUID, &openapi.FinishExecutionRQ{
-		Status:  status.Ptr(),
-		EndTime: endTime,
-	})
+	rq := &openapi.FinishExecutionRQ{EndTime: endTime}
+	if status != "" {
+		rq.Status = status.Ptr()
+	}
+	rs, err := r.client.FinishLaunch(ctx, r.launchUUID, rq)
 	if err == nil && rs != nil {
 		r.launchLink = rs.GetLink()
 	}
@@ -782,8 +785,8 @@ func (r *reporter) finishLaunch(
 func (r *reporter) finishTest(ev *testEvent, status gorppkg.Status) error {
 	testName := r.getTestName(ev)
 	testID := r.tests[testName]
-	r.failedTests[testKey{ev.Package, ev.Test}] = status == gorppkg.Statuses.Failed
-	status = r.containerStatus(status, ev)
+	status = r.testStatus(status, ev)
+	r.testStatuses[testKey{ev.Package, ev.Test}] = status
 
 	rq := &openapi.FinishTestItemRQ{
 		EndTime:    ev.Time,
@@ -796,19 +799,23 @@ func (r *reporter) finishTest(ev *testEvent, status gorppkg.Status) error {
 	return r.finishItemRQ(r.ctx, testID, rq)
 }
 
-// finishItem finishes a suite or a test. The item is not open anymore even if the request fails:
-// it must not be retried as interrupted.
+// finishItem finishes a suite or a test; an empty status lets ReportPortal compute it from the
+// children. The item is not open anymore even if the request fails: it must not be retried as
+// interrupted.
 func (r *reporter) finishItem(
 	ctx context.Context,
 	id string,
 	endTime time.Time,
 	status gorppkg.Status,
 ) error {
-	return r.finishItemRQ(ctx, id, &openapi.FinishTestItemRQ{
+	rq := &openapi.FinishTestItemRQ{
 		EndTime:    endTime,
-		Status:     status.Ptr(),
 		LaunchUuid: r.launchUUID,
-	})
+	}
+	if status != "" {
+		rq.Status = status.Ptr()
+	}
+	return r.finishItemRQ(ctx, id, rq)
 }
 
 func (r *reporter) finishItemRQ(
@@ -824,51 +831,73 @@ func (r *reporter) finishItemRQ(
 }
 
 func (r *reporter) finish(ev *testEvent, status gorppkg.Status) error {
-	if status == gorppkg.Statuses.Failed {
-		r.failed = true
-	}
 	if ev.Test == "" {
 		return r.finishSuite(ev, status)
 	}
 	return r.finishTest(ev, status)
 }
 
-// containerStatus is the status to finish a suite or a test with. A package or a test with subtests
-// that runs again runs only a part of its tests (gotestsum --rerun-fails) and can pass although a test
-// of an earlier run, which did not run again, has failed. Its item holds the tests of all runs, so it
-// stays FAILED then.
-func (r *reporter) containerStatus(status gorppkg.Status, ev *testEvent) gorppkg.Status {
-	if r.retries && status == gorppkg.Statuses.Passed && r.hasFailedTest(ev.Package, ev.Test) {
+// testStatus is the status to finish a test with. ReportPortal computes the status of an item with
+// children from its direct children only, and does not do it for a test that is finished with a status:
+// a test with a subtest that is not PASSED is finished FAILED, which go test does not do for a skipped
+// subtest. It also keeps a test with subtests that runs again (gotestsum --rerun-fails runs only its
+// failed subtests) FAILED while a subtest of an earlier run, which did not run again, has failed: its
+// item holds the subtests of all runs.
+func (r *reporter) testStatus(status gorppkg.Status, ev *testEvent) gorppkg.Status {
+	if status == gorppkg.Statuses.Passed && r.hasNotPassedSubtest(ev.Package, r.getTestName(ev)) {
 		return gorppkg.Statuses.Failed
 	}
 	return status
 }
 
+// suiteStatus is the status to finish the suite of a package with; empty lets ReportPortal compute it
+// from the tests (RPI-STATUS-008). A failure of the package itself, which its tests do not show (a build
+// failure, a failure with no failed test: TestMain, a panic in init, a test binary that exits), is sent
+// as FAILED. A suite that is reused and finished again for another run of its package gets the status
+// the server would compute sent explicitly, as before, since the server's computation for an item that
+// is finished again is not relied on: from the latest runs of the tests with retries, and without
+// retries, where the earlier runs stay counted items, FAILED once it was FAILED.
+func (r *reporter) suiteStatus(id, pkg string, ownFailure bool) gorppkg.Status {
+	previous, finishedBefore := r.suiteStatuses[id]
+	notPassed := func(s gorppkg.Status) bool { return s != gorppkg.Statuses.Passed }
+	computed := gorppkg.Statuses.Passed
+	if ownFailure || (!r.retries && previous == gorppkg.Statuses.Failed) ||
+		r.hasTestWithStatus(pkg, notPassed) {
+		computed = gorppkg.Statuses.Failed
+	}
+	r.suiteStatuses[id] = computed
+	if ownFailure || finishedBefore {
+		return computed
+	}
+	return ""
+}
+
 func (r *reporter) finishSuite(ev *testEvent, status gorppkg.Status) error {
-	r.failedPackages[ev.Package] = status == gorppkg.Statuses.Failed
-	status = r.containerStatus(status, ev)
+	failed := func(s gorppkg.Status) bool { return s == gorppkg.Statuses.Failed }
+	ownFailure := status == gorppkg.Statuses.Failed &&
+		(ev.FailedBuild != "" || !r.hasTestWithStatus(ev.Package, failed))
 	suiteID, found := r.suites[ev.Package]
-	if ev.FailedBuild != "" {
-		// The package was not built, so no test has run and, unless empty packages are reported, there
-		// is no suite yet. The failure must not get lost: the suite is reported with the build output.
-		if !found {
+	if !found {
+		switch {
+		case ownFailure:
+			// The package failed before any test was started (it could not be built, TestMain failed)
+			// and, unless empty packages are reported, there is no suite yet. Without one nothing in
+			// the launch would show the failure: the suite is reported, with the build output if any.
 			var err error
 			if suiteID, err = r.startSuite(ev); err != nil {
 				return err
 			}
-		}
-		r.logBuildFailure(ev, suiteID)
-
-		return r.finishItem(r.ctx, suiteID, ev.Time, status)
-	}
-	if !found {
-		// the package had no tests (or, for "skip", no test files), so no suite was started and
-		// there is nothing to finish
-		if !r.reportEmpty || status == gorppkg.Statuses.Skipped {
+		case !r.reportEmpty || status == gorppkg.Statuses.Skipped:
+			// the package had no tests (or, for "skip", no test files), so no suite was started and
+			// there is nothing to finish
 			return nil
+		default:
+			return fmt.Errorf("unable to find suiteID for package: %s", ev.Package)
 		}
-		return fmt.Errorf("unable to find suiteID for package: %s", ev.Package)
+	}
+	if ev.FailedBuild != "" {
+		r.logBuildFailure(ev, suiteID)
 	}
 
-	return r.finishItem(r.ctx, suiteID, ev.Time, status)
+	return r.finishItem(r.ctx, suiteID, ev.Time, r.suiteStatus(suiteID, ev.Package, ownFailure))
 }

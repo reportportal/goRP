@@ -65,6 +65,16 @@ var (
 				Sources: cli.EnvVars("LAUNCH_MODE"),
 				Value:   string(gorppkg.LaunchModes.Default),
 			},
+			&cli.StringFlag{
+				Name: "launch-status",
+				Usage: "Finish the launch with this status (" + strings.Join(
+					launchStatusNames(),
+					", ",
+				) + ") " +
+					"instead of the one ReportPortal computes from the tests (FAILED if any test is not PASSED, " +
+					"e.g. skipped). An interrupted run is finished INTERRUPTED anyway",
+				Sources: cli.EnvVars("LAUNCH_STATUS"),
+			},
 			&cli.BoolFlag{
 				Name: "rerun",
 				Usage: "Report into the latest launch with the same name instead of creating a new one " +
@@ -194,6 +204,10 @@ func reportLaunch(
 	if err != nil {
 		return "", "", err
 	}
+	launchStatus, err := test2jsonLaunchStatus(cmd.String("launch-status"))
+	if err != nil {
+		return "", "", err
+	}
 
 	opts := itemOptions(cmd)
 	opts.agentVersion = agentVersion(cmd)
@@ -202,6 +216,7 @@ func reportLaunch(
 	opts.mode = mode
 	opts.rerun = cmd.Bool("rerun")
 	opts.rerunOf = cmd.String("rerun-of")
+	opts.launchStatus = launchStatus
 
 	rep, err := runReporter(
 		ctx,
@@ -310,6 +325,38 @@ func test2jsonLaunchMode(value string) (gorppkg.LaunchMode, error) {
 		return "", cli.Exit(fmt.Sprintf("invalid --mode %q: expected %s or %s",
 			value, gorppkg.LaunchModes.Default, gorppkg.LaunchModes.Debug), 1)
 	}
+}
+
+// launchStatuses are the statuses ReportPortal accepts for a launch (RPI-STATUS-001).
+var launchStatuses = []gorppkg.Status{
+	gorppkg.Statuses.Passed,
+	gorppkg.Statuses.Failed,
+	gorppkg.Statuses.Stopped,
+	gorppkg.Statuses.Skipped,
+	gorppkg.Statuses.Interrupted,
+	gorppkg.Statuses.Canceled,
+	gorppkg.Statuses.Info,
+	gorppkg.Statuses.Warn,
+}
+
+func launchStatusNames() []string {
+	names := make([]string, 0, len(launchStatuses))
+	for _, s := range launchStatuses {
+		names = append(names, string(s))
+	}
+	return names
+}
+
+// test2jsonLaunchStatus validates the --launch-status value of `report test2json` (case-insensitive). Empty
+// means no status: ReportPortal computes it. An unknown status would be refused by the server with a 400
+// after the whole run was reported; failing here names the flag and the accepted values instead.
+func test2jsonLaunchStatus(value string) (gorppkg.Status, error) {
+	status := gorppkg.Status(strings.ToUpper(strings.TrimSpace(value)))
+	if status == "" || slices.Contains(launchStatuses, status) {
+		return status, nil
+	}
+	return "", cli.Exit(fmt.Sprintf("invalid --launch-status %q: expected one of %s",
+		value, strings.Join(launchStatusNames(), ", ")), 1)
 }
 
 // agentVersion is gorp's version as set on the root command ("1.2.3 (date)"), without the date.

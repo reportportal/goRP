@@ -1,0 +1,17 @@
+{"Time":"2026-12-14T15:30:55.626634-05:00","Action":"start","Package":"example.com/fake"}
+{"Time":"2026-12-14T15:30:55.756719-05:00","Action":"run","Package":"example.com/fake","Test":"TestFake"}
+{"Time":"2026-12-14T15:30:55.756786-05:00","Action":"output","Package":"example.com/fake","Test":"TestFake","Output":"=== RUN   TestFake\n","OutputType":"frame"}
+{"Time":"2026-12-14T15:30:55.756828-05:00","Action":"output","Package":"example.com/fake","Test":"TestFake","Output":"panic: just text\n"}
+{"Time":"2026-12-14T15:30:55.756835-05:00","Action":"output","Package":"example.com/fake","Test":"TestFake","Output":"line 2\n"}
+{"Time":"2026-12-14T15:30:55.756842-05:00","Action":"output","Package":"example.com/fake","Test":"TestFake","Output":"    x_test.go:12: tlog after\n"}
+{"Time":"2026-12-14T15:30:55.756852-05:00","Action":"output","Package":"example.com/fake","Test":"TestFake","Output":"stderr line\n"}
+{"Time":"2026-12-14T15:30:55.756863-05:00","Action":"output","Package":"example.com/fake","Test":"TestFake","Output":"--- PASS: TestFake (0.00s)\n","OutputType":"frame"}
+{"Time":"2026-12-14T15:30:55.756869-05:00","Action":"pass","Package":"example.com/fake","Test":"TestFake","Elapsed":0}
+{"Time":"2026-12-14T15:30:55.756877-05:00","Action":"run","Package":"example.com/fake","Test":"TestNext"}
+{"Time":"2026-12-14T15:30:55.756881-05:00","Action":"output","Package":"example.com/fake","Test":"TestNext","Output":"=== RUN   TestNext\n","OutputType":"frame"}
+{"Time":"2026-12-14T15:30:55.756887-05:00","Action":"output","Package":"example.com/fake","Test":"TestNext","Output":"next\n"}
+{"Time":"2026-12-14T15:30:55.756893-05:00","Action":"output","Package":"example.com/fake","Test":"TestNext","Output":"--- PASS: TestNext (0.00s)\n","OutputType":"frame"}
+{"Time":"2026-12-14T15:30:55.756899-05:00","Action":"pass","Package":"example.com/fake","Test":"TestNext","Elapsed":0}
+{"Time":"2026-12-14T15:30:55.756904-05:00","Action":"output","Package":"example.com/fake","Output":"PASS\n","OutputType":"frame"}
+{"Time":"2026-12-14T15:30:55.757897-05:00","Action":"output","Package":"example.com/fake","Output":"ok  \texample.com/fake\t0.131s\n"}
+{"Time":"2026-12-14T15:30:55.757923-05:00","Action":"pass","Package":"example.com/fake","Elapsed":0.131}

@@ -58,7 +58,8 @@ master and from the integration branch calib/stack. The tests are written from t
 make gorp pass, so these are gorp's gaps. Both builds differ the same way, except for
 `parametrized`.
 
-`passed`, `failed` and `unicode` match. `parametrized` matches with calib/stack, which sends
+`passed`, `failed` and `unicode` match. `panic` matches since gorp sends the panic and its goroutine
+traces as one ERROR log. `parametrized` matches with calib/stack, which sends
 `key=value` subtests as parameters.
 
 - **RPI-LIMIT-001 (MUST), `long-names`:** gorp sends the 2000-character test name, and its
@@ -74,9 +75,6 @@ make gorp pass, so these are gorp's gaps. Both builds differ the same way, excep
   with To Investigate instead of INTERRUPTED. go test reports a test killed by a signal as `fail`,
   and gorp passes that on. gorp also exits 0; the intent expects a non-zero exit code, which the
   checker doesn't compare.
-- **RPI-LOG-006 (SHOULD), `panic`:** the test is FAILED, but the panic message and its stack trace
-  arrive as INFO logs. Go 1.27 marks `t.Errorf` output with `OutputType: "error"`, but not a panic,
-  and gorp sends unmarked output at INFO.
 - **RPI-STATUS-008 (SHOULD), `skipped`:** gorp finishes the package suite and the launch with an
   explicit status. Here that status is PASSED, taken from go test's package result. The server would
   have computed FAILED from the skipped test, which is To Investigate. The skipped test itself

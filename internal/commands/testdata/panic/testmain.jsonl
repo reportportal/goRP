@@ -1,0 +1,10 @@
+{"Time":"2026-12-14T15:30:56.244568-05:00","Action":"start","Package":"example.com/tmain"}
+{"Time":"2026-12-14T15:30:56.369203-05:00","Action":"output","Package":"example.com/tmain","Output":"panic: main boom\n"}
+{"Time":"2026-12-14T15:30:56.369362-05:00","Action":"output","Package":"example.com/tmain","Output":"\n"}
+{"Time":"2026-12-14T15:30:56.369377-05:00","Action":"output","Package":"example.com/tmain","Output":"goroutine 1 [running]:\n"}
+{"Time":"2026-12-14T15:30:56.369386-05:00","Action":"output","Package":"example.com/tmain","Output":"example.com/tmain.TestMain(...)\n"}
+{"Time":"2026-12-14T15:30:56.369401-05:00","Action":"output","Package":"example.com/tmain","Output":"\texample.com/tmain/x_test.go:5\n"}
+{"Time":"2026-12-14T15:30:56.369408-05:00","Action":"output","Package":"example.com/tmain","Output":"main.main()\n"}
+{"Time":"2026-12-14T15:30:56.369414-05:00","Action":"output","Package":"example.com/tmain","Output":"\t_testmain.go:48 +0x94\n"}
+{"Time":"2026-12-14T15:30:56.369677-05:00","Action":"output","Package":"example.com/tmain","Output":"FAIL\texample.com/tmain\t0.125s\n","OutputType":"frame"}
+{"Time":"2026-12-14T15:30:56.369709-05:00","Action":"fail","Package":"example.com/tmain","Elapsed":0.125}

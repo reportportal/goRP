@@ -150,6 +150,8 @@ type reporter struct {
 	agentVersion string
 	// analyticsDone is closed when the usage event of the launch start was sent; nil if none was started
 	analyticsDone chan struct{}
+	// panic holds output that starts like a panic until it is known to be a crash (see reporter_panic.go)
+	panic *panicBlock
 }
 
 // reporterOptions are the optional settings of the test2json reporter.
@@ -221,8 +223,10 @@ func newReporter(
 }
 
 func (r *reporter) reportEvent(ev *testEvent) error {
+	// a panic's output ends with the test's (or the package's) result;
 	// output that continues a log follows it directly
 	if ev.Action != testActionOutput {
+		r.closePanic()
 		r.releasePendingLog()
 	}
 	var err error
@@ -296,6 +300,7 @@ func (r *reporter) receive() error {
 	}
 
 	// send the logs that are left, wait for all log batches and surface any failures
+	r.closePanic()
 	if err := r.finishLogs(); err != nil {
 		r.interrupt(prevEventTime)
 		return fmt.Errorf("reporting logs: %w", err)
@@ -337,6 +342,7 @@ func (r *reporter) interrupt(endTime time.Time) {
 	// the original context may be the reason we are here
 	ctx := context.WithoutCancel(r.ctx)
 
+	r.closePanic()
 	if err := r.finishLogs(); err != nil {
 		slog.Warn("unable to report remaining logs", "error", err)
 	}
@@ -618,6 +624,14 @@ func (r *reporter) log(ev *testEvent) {
 	if ev.Output == "" {
 		return
 	}
+	if r.holdPanic(ev) {
+		return
+	}
+	r.logOutput(ev)
+}
+
+// logOutput queues ev as a log, or merges it into the previous one when it continues it.
+func (r *reporter) logOutput(ev *testEvent) {
 	if shouldMergeOutput(ev) && r.pendingLog != nil {
 		lastLog := r.pendingLog
 		lastLog.Message = openapi.PtrString(lastLog.GetMessage() + "\n" + ev.Output)

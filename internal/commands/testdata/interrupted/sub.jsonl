@@ -1,0 +1,18 @@
+{"Time":"2026-12-14T15:32:43.665782-05:00","Action":"start","Package":"probe/sub"}
+{"Time":"2026-12-14T15:32:43.777486-05:00","Action":"run","Package":"probe/sub","Test":"TestParent"}
+{"Time":"2026-12-14T15:32:43.777562-05:00","Action":"output","Package":"probe/sub","Test":"TestParent","Output":"=== RUN   TestParent\n","OutputType":"frame"}
+{"Time":"2026-12-14T15:32:43.777612-05:00","Action":"run","Package":"probe/sub","Test":"TestParent/bad"}
+{"Time":"2026-12-14T15:32:43.777621-05:00","Action":"output","Package":"probe/sub","Test":"TestParent/bad","Output":"=== RUN   TestParent/bad\n","OutputType":"frame"}
+{"Time":"2026-12-14T15:32:43.77764-05:00","Action":"output","Package":"probe/sub","Test":"TestParent/bad","Output":"    x_test.go:4: assert\n","OutputType":"error"}
+{"Time":"2026-12-14T15:32:43.777657-05:00","Action":"output","Package":"probe/sub","Test":"TestParent/bad","Output":"--- FAIL: TestParent/bad (0.00s)\n","OutputType":"frame"}
+{"Time":"2026-12-14T15:32:43.777667-05:00","Action":"fail","Package":"probe/sub","Test":"TestParent/bad","Elapsed":0}
+{"Time":"2026-12-14T15:32:43.777679-05:00","Action":"run","Package":"probe/sub","Test":"TestParent/failnow"}
+{"Time":"2026-12-14T15:32:43.777688-05:00","Action":"output","Package":"probe/sub","Test":"TestParent/failnow","Output":"=== RUN   TestParent/failnow\n","OutputType":"frame"}
+{"Time":"2026-12-14T15:32:43.777697-05:00","Action":"output","Package":"probe/sub","Test":"TestParent/failnow","Output":"--- FAIL: TestParent/failnow (0.00s)\n","OutputType":"frame"}
+{"Time":"2026-12-14T15:32:43.777712-05:00","Action":"fail","Package":"probe/sub","Test":"TestParent/failnow","Elapsed":0}
+{"Time":"2026-12-14T15:32:43.777716-05:00","Action":"run","Package":"probe/sub","Test":"TestParent/hang"}
+{"Time":"2026-12-14T15:32:43.777727-05:00","Action":"output","Package":"probe/sub","Test":"TestParent/hang","Output":"=== RUN   TestParent/hang\n","OutputType":"frame"}
+{"Time":"2026-12-14T15:32:43.777731-05:00","Action":"output","Package":"probe/sub","Test":"TestParent/hang","Output":"    x_test.go:6: just log\n"}
+{"Time":"2026-12-14T15:32:44.780555-05:00","Action":"output","Package":"probe/sub","Test":"TestParent/hang","Output":"panic: test timed out after 1s\n"}
+{"Time":"2026-12-14T15:32:44.781272-05:00","Action":"output","Package":"probe/sub","Output":"FAIL\tprobe/sub\t1.115s\n","OutputType":"frame"}
+{"Time":"2026-12-14T15:32:44.781306-05:00","Action":"fail","Package":"probe/sub","Elapsed":1.116}

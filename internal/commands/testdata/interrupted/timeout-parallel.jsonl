@@ -1,0 +1,22 @@
+{"Time":"2026-12-14T14:58:11.482128-05:00","Action":"start","Package":"probe"}
+{"Time":"2026-12-14T14:58:11.545925-05:00","Action":"run","Package":"probe","Test":"TestPar"}
+{"Time":"2026-12-14T14:58:11.546028-05:00","Action":"output","Package":"probe","Test":"TestPar","Output":"=== RUN   TestPar\n","OutputType":"frame"}
+{"Time":"2026-12-14T14:58:11.546071-05:00","Action":"run","Package":"probe","Test":"TestPar/a"}
+{"Time":"2026-12-14T14:58:11.546073-05:00","Action":"output","Package":"probe","Test":"TestPar/a","Output":"=== RUN   TestPar/a\n","OutputType":"frame"}
+{"Time":"2026-12-14T14:58:11.546075-05:00","Action":"output","Package":"probe","Test":"TestPar/a","Output":"=== PAUSE TestPar/a\n","OutputType":"frame"}
+{"Time":"2026-12-14T14:58:11.546076-05:00","Action":"pause","Package":"probe","Test":"TestPar/a"}
+{"Time":"2026-12-14T14:58:11.546077-05:00","Action":"run","Package":"probe","Test":"TestPar/b"}
+{"Time":"2026-12-14T14:58:11.546078-05:00","Action":"output","Package":"probe","Test":"TestPar/b","Output":"=== RUN   TestPar/b\n","OutputType":"frame"}
+{"Time":"2026-12-14T14:58:11.546079-05:00","Action":"output","Package":"probe","Test":"TestPar/b","Output":"=== PAUSE TestPar/b\n","OutputType":"frame"}
+{"Time":"2026-12-14T14:58:11.54608-05:00","Action":"pause","Package":"probe","Test":"TestPar/b"}
+{"Time":"2026-12-14T14:58:11.54609-05:00","Action":"run","Package":"probe","Test":"TestPar/c"}
+{"Time":"2026-12-14T14:58:11.546091-05:00","Action":"output","Package":"probe","Test":"TestPar/c","Output":"=== RUN   TestPar/c\n","OutputType":"frame"}
+{"Time":"2026-12-14T14:58:11.546092-05:00","Action":"output","Package":"probe","Test":"TestPar/c","Output":"=== PAUSE TestPar/c\n","OutputType":"frame"}
+{"Time":"2026-12-14T14:58:11.546092-05:00","Action":"pause","Package":"probe","Test":"TestPar/c"}
+{"Time":"2026-12-14T14:58:11.546094-05:00","Action":"cont","Package":"probe","Test":"TestPar/a"}
+{"Time":"2026-12-14T14:58:11.546095-05:00","Action":"output","Package":"probe","Test":"TestPar/a","Output":"=== CONT  TestPar/a\n","OutputType":"frame"}
+{"Time":"2026-12-14T14:58:13.549337-05:00","Action":"output","Package":"probe","Test":"TestPar/a","Output":"panic: test timed out after 2s\n"}
+{"Time":"2026-12-14T14:58:13.549357-05:00","Action":"output","Package":"probe","Test":"TestPar/a","Output":"\trunning tests:\n"}
+{"Time":"2026-12-14T14:58:13.549359-05:00","Action":"output","Package":"probe","Test":"TestPar/a","Output":"\t\tTestPar/a (2s)\n"}
+{"Time":"2026-12-14T14:58:13.550023-05:00","Action":"output","Package":"probe","Output":"FAIL\tprobe\t2.068s\n","OutputType":"frame"}
+{"Time":"2026-12-14T14:58:13.550029-05:00","Action":"fail","Package":"probe","Elapsed":2.068}

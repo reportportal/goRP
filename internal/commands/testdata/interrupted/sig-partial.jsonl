@@ -1,0 +1,6 @@
+{"Time":"2026-12-14T15:35:11.181425-05:00","Action":"start","Package":"probe/s4"}
+{"Time":"2026-12-14T15:35:11.320284-05:00","Action":"run","Package":"probe/s4","Test":"TestSig"}
+{"Time":"2026-12-14T15:35:11.320356-05:00","Action":"output","Package":"probe/s4","Test":"TestSig","Output":"=== RUN   TestSig\n","OutputType":"frame"}
+{"Time":"2026-12-14T15:35:11.320627-05:00","Action":"output","Package":"probe/s4","Test":"TestSig","Output":"partialsignal: interrupt\n"}
+{"Time":"2026-12-14T15:35:11.320639-05:00","Action":"output","Package":"probe/s4","Output":"FAIL\tprobe/s4\t0.139s\n","OutputType":"frame"}
+{"Time":"2026-12-14T15:35:11.320646-05:00","Action":"fail","Package":"probe/s4","Elapsed":0.139}

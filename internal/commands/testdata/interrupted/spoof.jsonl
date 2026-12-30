@@ -1,0 +1,9 @@
+{"Time":"2026-12-14T15:32:43.40262-05:00","Action":"start","Package":"probe/spoof"}
+{"Time":"2026-12-14T15:32:43.525897-05:00","Action":"run","Package":"probe/spoof","Test":"TestSpoof"}
+{"Time":"2026-12-14T15:32:43.525982-05:00","Action":"output","Package":"probe/spoof","Test":"TestSpoof","Output":"=== RUN   TestSpoof\n","OutputType":"frame"}
+{"Time":"2026-12-14T15:32:43.526017-05:00","Action":"output","Package":"probe/spoof","Test":"TestSpoof","Output":"signal: interrupt\n"}
+{"Time":"2026-12-14T15:32:43.526032-05:00","Action":"run","Package":"probe/spoof","Test":"TestSpoof/child"}
+{"Time":"2026-12-14T15:32:43.526041-05:00","Action":"output","Package":"probe/spoof","Test":"TestSpoof/child","Output":"=== RUN   TestSpoof/child\n","OutputType":"frame"}
+{"Time":"2026-12-14T15:32:43.528443-05:00","Action":"output","Package":"probe/spoof","Test":"TestSpoof/child","Output":"panic: boom\n"}
+{"Time":"2026-12-14T15:32:43.528977-05:00","Action":"output","Package":"probe/spoof","Output":"FAIL\tprobe/spoof\t0.126s\n","OutputType":"frame"}
+{"Time":"2026-12-14T15:32:43.529007-05:00","Action":"fail","Package":"probe/spoof","Elapsed":0.126}

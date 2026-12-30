@@ -1,0 +1,12 @@
+{"Time":"2026-12-14T14:53:59.397075-05:00","Action":"start","Package":"github.com/reportportal/goRP/v5/conformance"}
+{"Time":"2026-12-14T14:53:59.47425-05:00","Action":"run","Package":"github.com/reportportal/goRP/v5/conformance","Test":"TestCompleted"}
+{"Time":"2026-12-14T14:53:59.474322-05:00","Action":"output","Package":"github.com/reportportal/goRP/v5/conformance","Test":"TestCompleted","Output":"=== RUN   TestCompleted\n","OutputType":"frame"}
+{"Time":"2026-12-14T14:53:59.474361-05:00","Action":"output","Package":"github.com/reportportal/goRP/v5/conformance","Test":"TestCompleted","Output":"    showcase_test.go:61: showcase: completed\n"}
+{"Time":"2026-12-14T14:53:59.474374-05:00","Action":"output","Package":"github.com/reportportal/goRP/v5/conformance","Test":"TestCompleted","Output":"--- PASS: TestCompleted (0.00s)\n","OutputType":"frame"}
+{"Time":"2026-12-14T14:53:59.474381-05:00","Action":"pass","Package":"github.com/reportportal/goRP/v5/conformance","Test":"TestCompleted","Elapsed":0}
+{"Time":"2026-12-14T14:53:59.474394-05:00","Action":"run","Package":"github.com/reportportal/goRP/v5/conformance","Test":"TestInterrupted"}
+{"Time":"2026-12-14T14:53:59.4744-05:00","Action":"output","Package":"github.com/reportportal/goRP/v5/conformance","Test":"TestInterrupted","Output":"=== RUN   TestInterrupted\n","OutputType":"frame"}
+{"Time":"2026-12-14T14:53:59.474406-05:00","Action":"output","Package":"github.com/reportportal/goRP/v5/conformance","Test":"TestInterrupted","Output":"    showcase_test.go:67: showcase: waiting to be stopped\n"}
+{"Time":"2026-12-14T14:54:00.20143-05:00","Action":"output","Package":"github.com/reportportal/goRP/v5/conformance","Test":"TestInterrupted","Output":"signal: interrupt\n"}
+{"Time":"2026-12-14T14:54:00.201538-05:00","Action":"output","Package":"github.com/reportportal/goRP/v5/conformance","Output":"FAIL\tgithub.com/reportportal/goRP/v5/conformance\t0.804s\n","OutputType":"frame"}
+{"Time":"2026-12-14T14:54:00.201577-05:00","Action":"fail","Package":"github.com/reportportal/goRP/v5/conformance","Elapsed":0.805}
